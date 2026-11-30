@@ -931,6 +931,21 @@ def _could_not_open_disc(makemkv_output: str) -> bool:
     return "failed to open disc" in makemkv_output.lower()
 
 
+def _needs_registration(makemkv_output: str) -> bool:
+    """
+    Whether MakeMKV refused the disc because it is not registered.
+
+    Blu-rays are shareware functionality. With no key and no evaluation
+    running, MakeMKV asks "Do you want to start evaluation period now?" --
+    a question nobody can answer in robot mode -- and then reports the same
+    "Failed to open disc" as a drive that is still spinning up. A Mamma Mia
+    Blu-ray was retried nine times, and blamed on the drive selection, the
+    morning after a beta key lapsed.
+    """
+    lowered = makemkv_output.lower()
+    return "functionality is shareware" in lowered or "evaluation period has expired" in lowered
+
+
 def _wait_for_drive(conn, job_id: str, seconds: float) -> None:
     """Sleep between attempts without making the job uncancellable."""
     deadline = time.monotonic() + seconds
@@ -977,7 +992,7 @@ def _scan_disc_with_retries(
             min_title_seconds=cfg.rip_min_title_seconds,
         )
         opened = bool(text) and not _could_not_open_disc(text)
-        if by_title or opened or attempt == DISC_OPEN_ATTEMPTS:
+        if by_title or opened or attempt == DISC_OPEN_ATTEMPTS or _needs_registration(text):
             return text, by_title
         _log_open_retry(conn, job_id, "disc scan", attempt)
         _wait_for_drive(conn, job_id, DISC_OPEN_RETRY_DELAY_SECONDS)
@@ -988,7 +1003,8 @@ def _failure_is_permanent(log_text: str) -> bool:
     """Failures another attempt cannot fix, so retrying only wastes the time."""
     lowered = log_text.lower()
     return (
-        "version is too old" in lowered
+        _needs_registration(log_text)
+        or "version is too old" in lowered
         or "temporary key has expired" in lowered
         or "no such file or directory" in lowered
         or "access denied" in lowered
@@ -1133,7 +1149,11 @@ def _rip_with_retries(
         if exit_code == 0:
             return log_text, exit_code
 
-        could_not_open = _could_not_open_disc(log_text) and not any(output_dir.glob("*.mkv"))
+        could_not_open = (
+            _could_not_open_disc(log_text)
+            and not _needs_registration(log_text)
+            and not any(output_dir.glob("*.mkv"))
+        )
         if could_not_open or _drive_lost_the_disc(log_text):
             if drive_failures >= drive_retries:
                 return log_text, exit_code
@@ -1835,6 +1855,14 @@ def _describe_makemkv_failure(log_text: str, log_path: Path) -> str:
         return (
             "MakeMKV cannot rip because its beta key expired or the installed version is too old. "
             f"Update MakeMKV or enter a valid registration key, then retry. See log: {log_path}"
+        )
+
+    if _needs_registration(log_text):
+        return (
+            "MakeMKV needs registering before it will open Blu-rays: it has no registration key and "
+            "no evaluation period running. Open MakeMKV and either accept the evaluation it offers or "
+            "enter a key under Help > Register, then retry. The drive and the disc are fine. "
+            f"See log: {log_path}"
         )
 
     stall = re.search(re.escape(STALL_NOTE.lower()) + r" (\d+)s \(([\d,]+) mb written\)", lowered)

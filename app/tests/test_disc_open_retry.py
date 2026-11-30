@@ -31,6 +31,15 @@ COULD_NOT_OPEN = (
     "TCOUNT:0\n"
 )
 OPENED = 'TCOUNT:1\nTINFO:0,9,0,"1:32:00"\n'
+# The Mamma Mia Blu-ray, the morning after a beta key lapsed.
+NOT_REGISTERED = (
+    'DRV:0,2,999,12,"BD-RE MATSHITA BD-MLT UJ272 1.00 WQ94  113956","MAMMA_MIA","D:"\n'
+    'MSG:5053,1544,1,"This functionality is shareware. You may evaluate it for 30 days after what '
+    "you would need to purchase an activation key if you like the functionality. Do you want to "
+    'start evaluation period now?"\n'
+    'MSG:5010,0,0,"Failed to open disc","Failed to open disc"\n'
+    "TCOUNT:0\n"
+)
 
 
 class DiscOpenRetryTests(unittest.TestCase):
@@ -73,6 +82,20 @@ class DiscOpenRetryTests(unittest.TestCase):
     def test_an_opened_disc_with_no_titles_is_not_retried(self) -> None:
         _, calls = self.scan(("TCOUNT:0\n", {}))
         self.assertEqual(calls, 1)
+
+    def test_an_unregistered_makemkv_is_not_waited_on(self) -> None:
+        (text, _), calls = self.scan((NOT_REGISTERED, {}), (OPENED, {0: {}}))
+        self.assertEqual(calls, 1)
+        self.assertTrue(rip._needs_registration(text))
+
+    def test_an_unregistered_makemkv_is_not_blamed_on_the_drive(self) -> None:
+        message = rip._describe_makemkv_failure(NOT_REGISTERED, Path("makemkv_disc_info.log"))
+        self.assertIn("needs registering", message)
+        self.assertNotIn("select that drive", message)
+
+    def test_an_unregistered_rip_is_not_retried(self) -> None:
+        (_, exit_code), calls = self.rip_attempts((NOT_REGISTERED, 11), ("saved", 0), auto_retries=3, drive_retries=8)
+        self.assertEqual((exit_code, calls), (11, 1))
 
     def rip_attempts(self, *results, leave_file=False, auto_retries=0, drive_retries=2):
         out = self.root / "rip_output"
