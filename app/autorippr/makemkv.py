@@ -45,10 +45,30 @@ class TitleCandidate:
     chapter_count: int
     segment_count: int
     name: str
+    # The video's display shape as MakeMKV reports it ("4:3", "16:9"), or ""
+    # when the scan did not say.
+    aspect_ratio: str = ""
 
     @property
     def duration_minutes(self) -> float:
         return self.duration_seconds / 60.0
+
+    @property
+    def is_full_screen(self) -> bool:
+        return self.aspect_ratio == "4:3"
+
+
+def _copy_preference(candidate: "TitleCandidate") -> tuple[bool, int, int]:
+    """
+    Sort key for copies of one feature: the copy to rip comes first.
+
+    A DVD often carries the film twice, widescreen and reframed to 4:3 "full
+    screen", a second or two apart in length. Size alone picked the full-screen
+    A Bug's Life (4.1 GB) over the widescreen one (3.5 GB): a 4:3 frame has
+    more picture to encode than a letterbox-shaped one. Between copies of
+    known shape, the one that is not 4:3 wins; size only breaks the tie.
+    """
+    return (candidate.is_full_screen, -candidate.size_bytes, candidate.title_id)
 
 
 def parse_duration(value: str) -> float:
@@ -94,6 +114,7 @@ def build_title_candidates(per_title: dict[int, dict[str, Any]]) -> list[TitleCa
                 size_bytes=_parse_size_bytes(fields),
                 chapter_count=_parse_int(fields, ATTR_CHAPTER_COUNT),
                 segment_count=_parse_int(fields, ATTR_SEGMENT_COUNT),
+                aspect_ratio=str(entry.get("aspect_ratio") or "").strip(),
                 name=str(
                     entry.get("display_name")
                     or fields.get(str(ATTR_NAME))
@@ -234,7 +255,7 @@ def _select_movie_titles(candidates: list[TitleCandidate], *, movie_mode: str) -
     # can have the larger copy land on scratched sectors, so the runners-up are
     # kept as fallbacks rather than thrown away.
     by_duration: dict[int, list[TitleCandidate]] = {}
-    for candidate in sorted(features, key=lambda c: (-c.size_bytes, c.title_id)):
+    for candidate in sorted(features, key=_copy_preference):
         # Round to 5s so trivially different variants of one feature collapse.
         key = int(round(candidate.duration_seconds / 5.0))
         by_duration.setdefault(key, []).append(candidate)
@@ -263,12 +284,26 @@ def _select_movie_titles(candidates: list[TitleCandidate], *, movie_mode: str) -
             reason=f"All {len(candidates)} title(s) look like feature content.",
             skipped=[],
         )
+    # Say so when shape, not size, decided which copy to rip.
+    widescreen_picks = [
+        group[0].title_id
+        for group in by_duration.values()
+        if group[0].title_id in selected_ids
+        and not group[0].is_full_screen
+        and any(c.is_full_screen and c.size_bytes > group[0].size_bytes for c in group[1:])
+    ]
+    shape_note = (
+        " Title " + ", ".join(str(t) for t in sorted(widescreen_picks))
+        + " is the widescreen copy, chosen over a larger full-screen (4:3) copy of the same length."
+        if widescreen_picks
+        else ""
+    )
     return TitleSelection(
         title_ids=[c.title_id for c in selected],
         alternates=alternates,
         reason=(
             f"Selected {len(selected)} feature title(s) of {len(candidates)}; "
-            f"longest is {longest / 60:.0f} min."
+            f"longest is {longest / 60:.0f} min.{shape_note}"
         ),
         skipped=skipped,
     )
@@ -307,7 +342,10 @@ def feature_versions(candidates: list[TitleCandidate]) -> list[TitleCandidate]:
         )
         if twin is None:
             versions.append(candidate)
-        elif candidate.size_bytes > twin.size_bytes and abs(candidate.duration_seconds - twin.duration_seconds) <= 5:
+        elif (
+            _copy_preference(candidate) < _copy_preference(twin)
+            and abs(candidate.duration_seconds - twin.duration_seconds) <= 5
+        ):
             versions[versions.index(twin)] = candidate
     return versions
 

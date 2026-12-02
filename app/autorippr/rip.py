@@ -745,7 +745,7 @@ def _resolve_version_choice(
     if picked is not None:
         twins = [
             c.title_id
-            for c in sorted(candidates, key=lambda c: (-c.size_bytes, c.title_id))
+            for c in sorted(candidates, key=lambda c: (c.is_full_screen, -c.size_bytes, c.title_id))
             if c.title_id != picked.title_id and abs(c.duration_seconds - picked.duration_seconds) <= 5
         ]
         append_job_log(
@@ -2406,13 +2406,23 @@ def _persist_rip_titles(conn, job_id: str, titles: list[RipTitleMetadata]) -> No
         )
 
 
+# SINFO:<title>,<stream>,20,<flags>,"16:9" -- a video stream's display shape.
+_SINFO_ASPECT_RATIO = re.compile(r'^SINFO:(\d+),\d+,20,\d+,"([^"]*)"')
+
+
 def _parse_makemkv_info_output(stdout: str) -> dict[int, dict[str, Any]]:
     """
     Parse MakeMKV `info` output and extract per-title metadata, including a best-effort display name.
     """
     per_title: dict[int, dict[str, Any]] = {}
+    aspect_by_title: dict[int, str] = {}
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
+        aspect = _SINFO_ASPECT_RATIO.match(line)
+        if aspect:
+            # Only video streams carry an aspect ratio; the first is the picture.
+            aspect_by_title.setdefault(int(aspect.group(1)), aspect.group(2).strip())
+            continue
         if not line.startswith("TINFO:"):
             continue
         # Parse CSV-like line robustly (quoted values, commas inside quotes).
@@ -2443,4 +2453,6 @@ def _parse_makemkv_info_output(stdout: str) -> dict[int, dict[str, Any]]:
         display = next((c for c in candidates if isinstance(c, str) and c.strip()), None)
         if display:
             entry["display_name"] = display.strip()
+        if aspect_by_title.get(title_id):
+            entry["aspect_ratio"] = aspect_by_title[title_id]
     return per_title
