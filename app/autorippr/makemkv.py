@@ -137,6 +137,9 @@ class TitleSelection:
     # A disc often carries two copies of the feature on different sectors, so
     # when the chosen one hits unreadable media the twin is worth a try.
     alternates: dict[int, list[int]] = field(default_factory=dict)
+    # Titles recognised as "play all" tracks, so a person choosing titles by
+    # hand can be warned off them.
+    play_all_ids: tuple[int, ...] = ()
 
     @property
     def is_everything(self) -> bool:
@@ -443,6 +446,7 @@ def _select_tv_titles(
         title_ids=keep,
         reason=f"Selected {len(keep)} episode title(s) of {len(candidates)}.",
         skipped=skipped,
+        play_all_ids=tuple(sorted(play_all_ids)),
     )
 
 

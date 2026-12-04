@@ -471,6 +471,17 @@ def recover_completed_rip(conn, cfg: AppConfig, job_id: str) -> dict[str, Any] |
         )
         conn.commit()
         return None
+    if not _recovered_rip_is_the_chosen_set(conn, cfg, job_id, titles):
+        append_job_log(
+            conn=conn,
+            job_id=job_id,
+            level="WARNING",
+            message="Not recovering the existing rip: it is not the set of titles chosen for this disc.",
+            from_status=None,
+            to_status=None,
+        )
+        conn.commit()
+        return None
     mismatches = _titles_not_matching_the_scan(titles, disc_info_by_title)
     if mismatches:
         append_job_log(
@@ -645,7 +656,17 @@ def _plan_title_selection(
     """
     if cfg.rip_title_selection == "all":
         return None, {}
+    asking = cfg.rip_title_selection == "ask"
     if not disc_info_by_title:
+        if asking:
+            # Ripping everything is the very thing a person who asked to
+            # choose wanted to avoid -- a "play all" track can double the rip
+            # and is where struggling drives tend to hang.
+            raise RipError(
+                "The disc scan did not return a list of titles, so there was nothing to choose "
+                "from and the rip was not started. Resume to scan the disc again; if the scan "
+                "keeps failing, clean the disc or try another drive."
+            )
         append_job_log(
             conn=conn,
             job_id=job_id,
@@ -659,9 +680,40 @@ def _plan_title_selection(
 
     job = get_job(conn, job_id) or {}
     candidates = build_title_candidates(disc_info_by_title)
+    if asking:
+        return _resolve_manual_selection(conn, cfg, job, candidates, disc_info_by_title)
     chosen = _resolve_version_choice(conn, cfg, job, candidates, disc_info_by_title)
     if chosen is not None:
         return chosen
+    selection = _automatic_selection(conn, cfg, job, candidates)
+
+    append_job_log(
+        conn=conn,
+        job_id=job_id,
+        level="INFO",
+        message=f"Title selection: {selection.reason}",
+        from_status=None,
+        to_status=None,
+    )
+    if selection.skipped:
+        append_job_log(
+            conn=conn,
+            job_id=job_id,
+            level="INFO",
+            message="Skipping " + "; ".join(selection.skipped),
+            from_status=None,
+            to_status=None,
+        )
+    conn.commit()
+
+    if selection.is_everything or not selection.title_ids:
+        return None, {}
+    return selection.title_ids, selection.alternates
+
+
+def _automatic_selection(conn, cfg: AppConfig, job: dict[str, Any], candidates):
+    """The titles worth ripping, judged from their lengths and TMDB's runtime."""
+    job_id = str(job.get("id") or "")
     typical_runtime = _tmdb_episode_runtime_minutes(conn, cfg, job)
     min_minutes, max_minutes = adaptive_episode_window(
         typical_runtime, cfg.min_episode_minutes, cfg.max_episode_minutes
@@ -686,29 +738,214 @@ def _plan_title_selection(
         min_episode_minutes=min_minutes,
         max_episode_minutes=max_minutes,
     )
+    return selection
 
-    append_job_log(
-        conn=conn,
-        job_id=job_id,
-        level="INFO",
-        message=f"Title selection: {selection.reason}",
-        from_status=None,
-        to_status=None,
-    )
-    if selection.skipped:
+
+def _resolve_manual_selection(
+    conn,
+    cfg: AppConfig,
+    job: dict[str, Any],
+    candidates,
+    disc_info_by_title: dict[int, dict[str, Any]],
+) -> tuple[list[int], dict[int, list[int]]]:
+    """
+    The titles a person ticked, or a pause until they have ticked some.
+
+    With rip_title_selection "ask" nothing is ripped on a guess: the first run
+    after the scan records what automatic selection would have picked, as the
+    starting ticks, and stops the job by raising TitleChoiceNeeded.
+    """
+    job_id = str(job["id"])
+    row = conn.execute("SELECT * FROM job_rip_title_selection WHERE job_id = ?", (job_id,)).fetchone()
+    picked = _match_chosen_titles(row, candidates, disc_info_by_title) if row else None
+    if picked:
+        ids = [c.title_id for c in picked]
+        lengths = ", ".join(f"{c.title_id} ({_format_length(c.duration_seconds)})" for c in picked)
         append_job_log(
             conn=conn,
             job_id=job_id,
             level="INFO",
-            message="Skipping " + "; ".join(selection.skipped),
+            # Worded so _expected_title_count_from_logs can read the count.
+            message=f"Title selection: Selected {len(ids)} title(s) you chose: {lengths}.",
             from_status=None,
             to_status=None,
         )
-    conn.commit()
+        conn.commit()
+        return ids, {}
+    if row and row["chosen_json"]:
+        append_job_log(
+            conn=conn,
+            job_id=job_id,
+            level="WARNING",
+            message="The titles chosen earlier do not match the disc as scanned now; choose them again.",
+            from_status=None,
+            to_status=None,
+        )
 
-    if selection.is_everything or not selection.title_ids:
-        return None, {}
-    return selection.title_ids, selection.alternates
+    selection = _automatic_selection(conn, cfg, job, candidates)
+    every_id = [c.title_id for c in candidates]
+    suggested = every_id if selection.is_everything or not selection.title_ids else list(selection.title_ids)
+    conn.execute(
+        """
+        INSERT INTO job_rip_title_selection (job_id, suggested_json, play_all_json, chosen_json, updated_at)
+        VALUES (?, ?, ?, NULL, ?)
+        ON CONFLICT(job_id) DO UPDATE SET
+            suggested_json = excluded.suggested_json,
+            play_all_json = excluded.play_all_json,
+            chosen_json = NULL,
+            updated_at = excluded.updated_at
+        """,
+        (job_id, json.dumps(suggested), json.dumps(list(selection.play_all_ids)), now_iso()),
+    )
+    append_job_log(
+        conn=conn,
+        job_id=job_id,
+        level="INFO",
+        message=(
+            f"Disc scanned: {len(candidates)} title(s) found. Choose which to rip; "
+            f"{len(suggested)} are ticked to start with."
+        ),
+        from_status=None,
+        to_status=None,
+    )
+    conn.commit()
+    clear_progress(conn, job_id)
+    set_awaiting_review(conn, job_id, True)
+    raise TitleChoiceNeeded(f"Choose which of the {len(candidates)} titles on this disc to rip.")
+
+
+def _match_chosen_titles(row, candidates, disc_info_by_title: dict[int, dict[str, Any]]):
+    """The chosen titles in a fresh scan, or None if any of them is gone."""
+    try:
+        chosen = json.loads(row["chosen_json"] or "null")
+    except (TypeError, ValueError):
+        return None
+    if not chosen:
+        return None
+    matched = []
+    for entry in chosen:
+        duration = float(entry.get("duration_seconds") or 0)
+        source = str(entry.get("source") or "")
+        fits = [
+            c
+            for c in candidates
+            if abs(c.duration_seconds - duration) <= 5
+            and (not source or source_name(disc_info_by_title.get(c.title_id, {})) == source)
+            and c not in matched
+        ]
+        if not fits:
+            return None
+        # Prefer the same number when it still fits; otherwise the playlist
+        # and length are what identify it.
+        same_id = [c for c in fits if c.title_id == int(entry.get("title_id", -1))]
+        matched.append((same_id or fits)[0])
+    return sorted(matched, key=lambda c: c.title_id)
+
+
+def choose_rip_titles(conn, cfg: AppConfig, job_id: str, title_ids: list[int]) -> dict[str, Any]:
+    """Record which titles to rip; the next pipeline run rips exactly those."""
+    info = _saved_disc_info(cfg, job_id)
+    by_id = {c.title_id: c for c in build_title_candidates(info)}
+    if not by_id:
+        raise RipError("There is no disc scan for this job to choose titles from. Resume to scan the disc.")
+    wanted = sorted(set(int(t) for t in title_ids))
+    if not wanted:
+        raise RipError("Choose at least one title to rip.")
+    unknown = [t for t in wanted if t not in by_id]
+    if unknown:
+        raise RipError(f"Title(s) {', '.join(map(str, unknown))} are not on this disc.")
+    chosen = [
+        {
+            "title_id": t,
+            "source": source_name(info.get(t, {})),
+            "duration_seconds": by_id[t].duration_seconds,
+        }
+        for t in wanted
+    ]
+    conn.execute(
+        """
+        INSERT INTO job_rip_title_selection (job_id, chosen_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(job_id) DO UPDATE SET
+            chosen_json = excluded.chosen_json,
+            updated_at = excluded.updated_at
+        """,
+        (job_id, json.dumps(chosen), now_iso()),
+    )
+    append_job_log(
+        conn=conn,
+        job_id=job_id,
+        level="INFO",
+        message=f"Titles chosen: {', '.join(map(str, wanted))}.",
+        from_status=None,
+        to_status=None,
+    )
+    conn.commit()
+    set_awaiting_review(conn, job_id, False)
+    return {"job_id": job_id, "title_ids": wanted}
+
+
+def describe_rip_title_choice(conn, cfg: AppConfig, job: dict[str, Any]) -> dict[str, Any] | None:
+    """The titles on the disc and which are ticked, for the UI's picker."""
+    row = conn.execute(
+        "SELECT * FROM job_rip_title_selection WHERE job_id = ?", (str(job["id"]),)
+    ).fetchone()
+    if not row:
+        return None
+    info_path = Path(cfg.staging_root) / "jobs" / str(job["id"]) / "logs" / "makemkv_disc_info.log"
+    try:
+        text = info_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    info = _parse_makemkv_info_output(text)
+    candidates = build_title_candidates(info)
+    if not candidates:
+        return None
+
+    def ids(column: str) -> list[int]:
+        try:
+            value = json.loads(row[column] or "null")
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(value, list):
+            return []
+        return [int(v["title_id"] if isinstance(v, dict) else v) for v in value]
+
+    chosen = ids("chosen_json")
+    play_all = set(ids("play_all_json"))
+    audio = parse_audio_languages(text)
+    return {
+        "pending": bool(job.get("awaiting_review")) and str(job.get("status")) == "ripping" and not chosen,
+        "suggested_title_ids": ids("suggested_json"),
+        "chosen_title_ids": chosen,
+        "titles": [
+            {
+                "title_id": c.title_id,
+                "name": c.name,
+                "duration_seconds": c.duration_seconds,
+                "chapter_count": c.chapter_count,
+                "size_bytes": c.size_bytes,
+                "audio_languages": audio.get(c.title_id, []),
+                "source": source_name(info.get(c.title_id, {})),
+                "play_all": c.title_id in play_all,
+            }
+            for c in sorted(candidates, key=lambda c: c.title_id)
+        ],
+    }
+
+
+def _recovered_rip_is_the_chosen_set(conn, cfg: AppConfig, job_id: str, titles) -> bool:
+    """Whether leftover output is exactly the titles a person chose."""
+    if cfg.rip_title_selection != "ask":
+        return True
+    row = conn.execute("SELECT chosen_json FROM job_rip_title_selection WHERE job_id = ?", (job_id,)).fetchone()
+    try:
+        chosen = json.loads(row["chosen_json"] or "null") if row else None
+    except (TypeError, ValueError):
+        chosen = None
+    if not chosen:
+        return False
+    return {int(t.title_id) for t in titles} == {int(c["title_id"]) for c in chosen}
 
 
 class TitleChoiceNeeded(Exception):
@@ -893,7 +1130,12 @@ def describe_title_versions(conn, cfg: AppConfig, job: dict[str, Any]) -> dict[s
     audio = parse_audio_languages(text)
     chosen = int(row["chosen_title_id"]) if row and row["chosen_title_id"] is not None else None
     return {
-        "pending": bool(job.get("awaiting_review")) and str(job.get("status")) == "ripping" and chosen is None,
+        # Needs the row: an "ask" job waiting on its own picker must not show
+        # this one too.
+        "pending": row is not None
+        and bool(job.get("awaiting_review"))
+        and str(job.get("status")) == "ripping"
+        and chosen is None,
         "chosen_title_id": chosen,
         "suggested_title_id": row["suggested_title_id"] if row else None,
         "tmdb_runtime_minutes": row["suggested_runtime_minutes"] if row else None,
@@ -1219,7 +1461,8 @@ def _disc_info_for_rip(
     anything, and reused where it has already been given.
     """
     job = get_job(conn, job_id) or {}
-    if _separate_scan_is_wasted(job, optical_drive):
+    # Choosing titles needs the list, so "ask" always scans.
+    if cfg.rip_title_selection != "ask" and _separate_scan_is_wasted(job, optical_drive):
         append_job_log(
             conn=conn,
             job_id=job_id,

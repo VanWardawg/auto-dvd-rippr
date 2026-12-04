@@ -91,6 +91,11 @@ export async function getSeasonEpisodes(tmdbId: number, seasonNumber: number): P
   return result.episodes;
 }
 
+/** Pick the titles to rip when title selection is "ask"; Resume then rips them. */
+export async function chooseRipTitles(jobId: string, titleIds: number[]): Promise<void> {
+  await invoke("choose_rip_titles", { jobId, titleIds });
+}
+
 /** Pick the cut to rip on a multi-version disc; Resume then rips it. */
 export async function chooseTitleVersion(jobId: string, titleId: number): Promise<void> {
   await invoke("choose_title_version", { jobId, titleId });

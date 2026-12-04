@@ -622,8 +622,9 @@ def _run_pipeline_for_job(conn, cfg: AppConfig, job_id: str, mock_rip: bool = Fa
 
         return {"status": status}
     except TitleChoiceNeeded as exc:
-        # Not a failure: the disc has several cuts of the movie and the job
-        # waits, still in ripping with the disc in the drive, for a pick.
+        # Not a failure: the disc has several cuts of the movie, or titles
+        # are chosen by hand, and the job waits, still in ripping with the
+        # disc in the drive, for a pick.
         return {"status": "ripping", "needs_review": True, "title_choice": str(exc)}
     except (RipError, TmdbError, MappingError, SplitError, NamingError, TransferError) as exc:
         _transition_job_to_error_if_active(conn, job_id, str(exc))

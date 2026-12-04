@@ -182,6 +182,18 @@ CREATE TABLE IF NOT EXISTS job_title_choice (
     FOREIGN KEY(job_id) REFERENCES jobs(id)
 );
 
+-- The titles a person ticked when rip_title_selection is "ask". Each chosen
+-- title is kept with its source playlist and length, like job_title_choice,
+-- because MakeMKV's title numbers can shift between scans.
+CREATE TABLE IF NOT EXISTS job_rip_title_selection (
+    job_id TEXT PRIMARY KEY,
+    suggested_json TEXT,
+    play_all_json TEXT,
+    chosen_json TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES jobs(id)
+);
+
 CREATE TABLE IF NOT EXISTS job_progress (
     job_id TEXT PRIMARY KEY,
     stage TEXT NOT NULL,
@@ -211,7 +223,7 @@ CREATE TABLE IF NOT EXISTS job_progress (
 # writing progress at the same time. Gating on PRAGMA user_version means the
 # DDL runs once per schema change instead. Forget to bump it and your new
 # table will not appear on existing databases.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def open_db(db_path: str) -> sqlite3.Connection:

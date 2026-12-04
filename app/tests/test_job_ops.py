@@ -122,6 +122,10 @@ class DeleteJobTests(unittest.TestCase):
                     "INSERT INTO job_title_choice (job_id, chosen_title_id, updated_at) VALUES (?,?,?)",
                     (job_id, 2, now),
                 )
+                conn.execute(
+                    "INSERT INTO job_rip_title_selection (job_id, chosen_json, updated_at) VALUES (?,?,?)",
+                    (job_id, "[]", now),
+                )
                 conn.commit()
 
                 # Every referencing table must actually have a row, or this

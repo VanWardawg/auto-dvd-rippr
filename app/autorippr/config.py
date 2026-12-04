@@ -28,7 +28,7 @@ ENV_OVERRIDES = {
 VALID_LIBRARY_TYPES = {"tv", "movies", "both"}
 VALID_ORDER_MODES = {"aired", "dvd", "absolute"}
 VALID_COLLISION_POLICIES = {"skip", "overwrite"}
-VALID_TITLE_SELECTION_MODES = {"auto", "all"}
+VALID_TITLE_SELECTION_MODES = {"auto", "all", "ask"}
 
 
 class ConfigError(ValueError):
@@ -100,7 +100,8 @@ class AppConfig:
     transfer_backoff_seconds: int = 3
     collision_policy: str = "skip"
     # "auto" picks the titles worth ripping from the disc scan; "all" restores
-    # the previous behaviour of ripping every title MakeMKV reports.
+    # the previous behaviour of ripping every title MakeMKV reports. "ask"
+    # scans the disc, then waits for a person to tick the titles to rip.
     rip_title_selection: str = "auto"
     # Titles shorter than this are ignored entirely. Must be used identically
     # for the disc scan and the rip -- MakeMKV renumbers titles after
@@ -202,7 +203,7 @@ def load_config(config_path: str) -> AppConfig:
     title_selection = str(merged.get("rip_title_selection", "auto")).strip().lower()
     if title_selection not in VALID_TITLE_SELECTION_MODES:
         raise ConfigError(
-            "Invalid rip_title_selection. Expected one of: auto, all."
+            "Invalid rip_title_selection. Expected one of: auto, all, ask."
         )
 
     staging_root = str(merged["staging_root"]).strip()

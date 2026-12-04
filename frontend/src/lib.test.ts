@@ -10,6 +10,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   BOOLEAN_CONFIG_KEYS,
+  defaultRipTitlePicks,
+  describeRipTitle,
+  toggleRipTitlePick,
   defaultTitleVersion,
   describeTitleVersion,
   buildDriveCardState,
@@ -824,6 +827,44 @@ describe("multi-version discs", () => {
     expect(film.hint).toContain("TMDB");
     expect(film.details).toContain("Audio: English, French");
     expect(describeTitleVersion(versions.versions[0], versions).hint).toContain("extended");
+  });
+});
+
+describe("choosing titles by hand", () => {
+  // Arrested Development S1 D3: a 2:48 play-all, then the episodes.
+  const title = (title_id: number, duration_seconds: number, play_all = false) => ({
+    title_id,
+    name: "ARRESTED_DEVELOPMENT_S1_D3",
+    duration_seconds,
+    chapter_count: play_all ? 41 : 6,
+    size_bytes: 1e9,
+    audio_languages: [],
+    source: "",
+    play_all,
+  });
+  const choice = {
+    pending: true,
+    suggested_title_ids: [1, 2],
+    chosen_title_ids: [] as number[],
+    titles: [title(0, 10112, true), title(1, 1264), title(2, 1265)],
+  };
+
+  it("opens with the suggested titles ticked", () => {
+    expect(defaultRipTitlePicks(choice)).toEqual([1, 2]);
+  });
+
+  it("keeps a choice already made", () => {
+    expect(defaultRipTitlePicks({ ...choice, chosen_title_ids: [2] })).toEqual([2]);
+  });
+
+  it("warns about the play-all track", () => {
+    expect(describeRipTitle(choice.titles[0], choice).hint).toContain("play all");
+    expect(describeRipTitle(choice.titles[1], choice).hint).toBe("Suggested");
+  });
+
+  it("toggles picks in title order", () => {
+    expect(toggleRipTitlePick([2], 0)).toEqual([0, 2]);
+    expect(toggleRipTitlePick([0, 2], 0)).toEqual([2]);
   });
 });
 
