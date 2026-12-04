@@ -74,6 +74,69 @@ class DiscOpenRetryTests(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(titles, {0: {}})
 
+    def timed_out(self, limit: int) -> tuple[str, dict]:
+        return f"{rip.SCAN_TIMED_OUT_MARKER} {limit}\nCOMMAND: x\n", {}
+
+    def limits(self, *results):
+        with patch.object(rip, "_read_makemkv_disc_info", side_effect=list(results)) as read:
+            outcome = rip._scan_disc_with_retries(self.conn, self.cfg, self.job_id, "dev:E:", "E:")
+        return outcome, [call.kwargs["timeout_seconds"] for call in read.call_args_list]
+
+    def logs(self) -> list[str]:
+        return [r["message"] for r in self.conn.execute("SELECT message FROM job_logs WHERE job_id = ?", (self.job_id,))]
+
+    def test_a_scan_that_runs_out_of_time_gets_longer(self) -> None:
+        # Arrested Development S1 D3 needed about five minutes to open on a 1x
+        # slim drive; three 300s attempts each stopped it just short.
+        limit = rip._disc_scan_timeout_seconds(self.cfg, "E:")
+        (_, titles), limits = self.limits(self.timed_out(limit), (OPENED, {0: {}}))
+        self.assertEqual(limits, [limit, limit * 2])
+        self.assertEqual(titles, {0: {}})
+
+    def test_a_timeout_is_not_reported_as_a_disc_that_would_not_open(self) -> None:
+        limit = rip._disc_scan_timeout_seconds(self.cfg, "E:")
+        self.limits(self.timed_out(limit), (OPENED, {0: {}}))
+        logged = " ".join(self.logs())
+        self.assertIn("still running", logged)
+        self.assertNotIn("could not open", logged)
+
+    def test_two_timeouts_stop_the_scan(self) -> None:
+        limit = rip._disc_scan_timeout_seconds(self.cfg, "E:")
+        (text, titles), limits = self.limits(self.timed_out(limit), self.timed_out(limit * 2), (OPENED, {0: {}}))
+        self.assertEqual(len(limits), 2)
+        self.assertTrue(rip._scan_timed_out(text))
+        self.assertEqual(titles, {})
+
+    def test_a_timed_out_scan_is_logged_as_one(self) -> None:
+        log_dir = self.root / "jobs" / self.job_id / "logs"
+        log_dir.mkdir(parents=True)
+        limit = rip._disc_scan_timeout_seconds(self.cfg, "E:")
+        with patch.object(rip, "_separate_scan_is_wasted", return_value=False), patch.object(
+            rip, "_disc_identity", return_value=None
+        ), patch.object(rip, "_reusable_disc_scan", return_value=None), patch.object(
+            rip, "_scan_disc_with_retries", return_value=self.timed_out(limit * 2)
+        ):
+            titles = rip._disc_info_for_rip(self.conn, self.cfg, self.job_id, "dev:E:", "E:", log_dir)
+        self.assertEqual(titles, {})
+        self.assertTrue(any(f"after {limit * 2}s" in m for m in self.logs()))
+        self.assertNotIn("Disc-info scan completed.", self.logs())
+
+    def test_the_default_limit_allows_a_slow_dvd(self) -> None:
+        self.assertGreaterEqual(rip._disc_scan_timeout_seconds(self.cfg, "E:"), 600)
+
+    def test_the_real_timeout_is_caught_and_labelled(self) -> None:
+        exe = self.root / "makemkvcon64.exe"
+        exe.write_bytes(b"")
+        timeout = rip.subprocess.TimeoutExpired(cmd="x", timeout=5, output="PRGT:3100,0,\"Opening DVD disc\"\n")
+        with patch.object(rip, "_resolve_makemkv_cli_path", return_value=exe), patch.object(
+            rip.subprocess, "run", side_effect=timeout
+        ):
+            text, titles = rip._read_makemkv_disc_info(str(exe), "dev:E:", 5)
+        self.assertTrue(rip._scan_timed_out(text))
+        self.assertEqual(rip._scan_limit_seconds(text), 5)
+        self.assertIn("Opening DVD disc", text)
+        self.assertEqual(titles, {})
+
     def test_scan_gives_up_after_the_last_attempt(self) -> None:
         (text, _), calls = self.scan(*[(COULD_NOT_OPEN, {})] * rip.DISC_OPEN_ATTEMPTS)
         self.assertEqual(calls, rip.DISC_OPEN_ATTEMPTS)
