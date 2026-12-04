@@ -130,6 +130,7 @@ fn main() {
             get_tv_show_seasons,
             get_season_episodes,
             choose_title_version,
+            choose_rip_titles,
             select_tmdb_candidate,
             override_mapping,
             override_mapping_source,
@@ -370,6 +371,15 @@ async fn get_tv_show_seasons(
         args.push("--discs-in-set".to_string());
         args.push(total.to_string());
     }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_python_json(&refs)
+}
+
+/// Pick which titles to rip when title selection is set to "ask".
+#[tauri::command]
+async fn choose_rip_titles(job_id: String, title_ids: Vec<i64>) -> Result<Value, String> {
+    let mut args = vec!["rip".to_string(), "choose-titles".to_string(), job_id];
+    args.extend(title_ids.iter().map(|id| id.to_string()));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     run_python_json(&refs)
 }

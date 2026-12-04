@@ -212,6 +212,25 @@ export interface TitleVersions {
   versions: TitleVersion[];
 }
 
+/** One title on the disc, offered for ticking when title selection is "ask". */
+export interface RipTitleOption {
+  title_id: number;
+  name: string;
+  duration_seconds: number;
+  chapter_count: number;
+  size_bytes: number;
+  audio_languages: string[];
+  source: string;
+  play_all: boolean;
+}
+
+export interface RipTitleChoice {
+  pending: boolean;
+  suggested_title_ids: number[];
+  chosen_title_ids: number[];
+  titles: RipTitleOption[];
+}
+
 export interface JobSnapshot {
   job: JobSummary;
   logs: JobLog[];
@@ -220,6 +239,7 @@ export interface JobSnapshot {
   // The rip title each movie slot will be named from -- picked or defaulted.
   movie_slot_sources?: MovieSlotSource[];
   title_versions?: TitleVersions | null;
+  rip_title_choice?: RipTitleChoice | null;
   tmdb_candidates: TmdbCandidate[];
   episode_mappings: EpisodeMapping[];
   split_plans: SplitPlan[];

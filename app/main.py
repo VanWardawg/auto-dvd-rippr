@@ -25,7 +25,9 @@ from autorippr.state import (
 )
 from autorippr.rip import (
     RipError,
+    choose_rip_titles,
     choose_title_version,
+    describe_rip_title_choice,
     describe_title_versions,
     discover_optical_drives,
     execute_rip_job,
@@ -727,6 +729,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rip_choose.add_argument("job_id")
     rip_choose.add_argument("title_id", type=int)
+    rip_choose_titles = rip_sub.add_parser(
+        "choose-titles", help="Pick which titles to rip when title selection is set to ask"
+    )
+    rip_choose_titles.add_argument("job_id")
+    rip_choose_titles.add_argument("title_ids", type=int, nargs="+")
 
     rip_drives = rip_sub.add_parser("drives", help="List optical drives/disc status")
     rip_drives.set_defaults(_cmd="rip_drives")
@@ -1061,6 +1068,7 @@ def main() -> int:
                         "selected_movies": [dict(r) for r in selected_movies],
                         "movie_slot_sources": _movie_slot_sources(conn, job, selected_movies),
                         "title_versions": describe_title_versions(conn, cfg, job),
+                        "rip_title_choice": describe_rip_title_choice(conn, cfg, job),
                         "season_episodes": season_episodes,
                         "all_season_episodes": all_season_episodes,
                         "tmdb_candidates": [dict(r) for r in tmdb_rows],
@@ -1170,6 +1178,13 @@ def main() -> int:
             return 0
 
     if args.command == "rip":
+        if args.rip_command == "choose-titles":
+            try:
+                print(json.dumps(choose_rip_titles(conn, cfg, args.job_id, args.title_ids), indent=2))
+                return 0
+            except RipError as exc:
+                print(f"Rip error: {exc}", file=sys.stderr)
+                return 5
         if args.rip_command == "choose-version":
             try:
                 print(json.dumps(choose_title_version(conn, cfg, args.job_id, args.title_id), indent=2))

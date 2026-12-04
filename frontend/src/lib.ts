@@ -18,6 +18,8 @@ import type {
   SelectedMovieSlot,
   SplitPlan,
   StartJobRequest,
+  RipTitleChoice,
+  RipTitleOption,
   TitleVersion,
   TitleVersions,
   TmdbCandidate,
@@ -212,6 +214,34 @@ export function defaultTitleVersion(versions: TitleVersions): number | null {
   if (versions.chosen_title_id != null) return versions.chosen_title_id;
   if (versions.suggested_title_id != null) return versions.suggested_title_id;
   return versions.versions[0]?.title_id ?? null;
+}
+
+/** The titles ticked when the title picker opens: a choice already made, else the suggestion. */
+export function defaultRipTitlePicks(choice: RipTitleChoice): number[] {
+  if (choice.chosen_title_ids.length) return [...choice.chosen_title_ids];
+  return [...choice.suggested_title_ids];
+}
+
+/** One line per title for the picker, with a warning on "play all" tracks. */
+export function describeRipTitle(title: RipTitleOption, choice: RipTitleChoice) {
+  const details = [
+    `${title.chapter_count} chapters`,
+    formatBytes(title.size_bytes),
+    title.audio_languages.length ? `Audio: ${[...new Set(title.audio_languages)].join(", ")}` : null,
+  ].filter(Boolean);
+  let hint: string | null = null;
+  if (title.play_all) {
+    hint = "Looks like a \"play all\" of the episodes -- usually not needed";
+  } else if (choice.suggested_title_ids.includes(title.title_id)) {
+    hint = "Suggested";
+  }
+  return { length: formatRunLength(title.duration_seconds), details: details.join(" · "), hint };
+}
+
+/** Add or remove one title from the picks, keeping them in title order. */
+export function toggleRipTitlePick(picks: number[], titleId: number): number[] {
+  const next = picks.includes(titleId) ? picks.filter((id) => id !== titleId) : [...picks, titleId];
+  return next.sort((a, b) => a - b);
 }
 
 export function parseTitles(value?: string) {

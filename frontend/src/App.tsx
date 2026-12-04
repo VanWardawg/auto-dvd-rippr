@@ -37,6 +37,7 @@ import {
   saveRuntimeConfig,
   startPipeline,
   chooseTitleVersion,
+  chooseRipTitles,
 } from "./api";
 import {
   BOOLEAN_CONFIG_KEYS,
@@ -63,6 +64,9 @@ import {
   fileNameFromPath,
   defaultTitleVersion,
   describeTitleVersion,
+  defaultRipTitlePicks,
+  describeRipTitle,
+  toggleRipTitlePick,
   formatBytes,
   formatCalendarDate,
   formatCompletionSince,
@@ -247,6 +251,8 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<JobSnapshot | null>(null);
   // The cut picked on a multi-version disc, before it is confirmed.
   const [versionPick, setVersionPick] = useState<number | null>(null);
+  // The titles ticked when title selection is "ask", before they are confirmed.
+  const [ripTitlePicks, setRipTitlePicks] = useState<number[]>([]);
   // What the last test notification reported, shown under the webhook field.
   const [notifyTestResult, setNotifyTestResult] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"overview" | "activity" | "artifacts" | "json" | "settings">("overview");
@@ -838,6 +844,12 @@ export default function App() {
     // Re-seed only when the job or its versions change, not on every poll,
     // so a pick the user is making is not reset by the 3-second refresh.
   }, [selectedJobId, titleVersions?.pending, titleVersions?.suggested_title_id, titleVersions?.versions.length]);
+
+  const ripTitleChoice = snapshot?.rip_title_choice ?? null;
+  useEffect(() => {
+    setRipTitlePicks(ripTitleChoice ? defaultRipTitlePicks(ripTitleChoice) : []);
+    // Same as above: re-seed when the job or the scan changes, not per poll.
+  }, [selectedJobId, ripTitleChoice?.pending, ripTitleChoice?.titles.length, ripTitleChoice?.suggested_title_ids.join(",")]);
 
   async function runAction(name: string, fn: () => Promise<void>) {
     setBusyAction(name);
@@ -2211,6 +2223,50 @@ export default function App() {
             </div>
           </div>
         ) : null}
+        {!showSettingsTab && ripTitleChoice?.pending ? (
+          <div className="review-banner version-picker">
+            <div>
+              <strong>Choose which of the {ripTitleChoice.titles.length} titles on this disc to rip</strong>
+              <p>The likely episodes or film are ticked. Nothing has been ripped yet, and the disc stays in the drive.</p>
+              <div className="version-options" role="group" aria-label="Titles to rip">
+                {ripTitleChoice.titles.map((title) => {
+                  const info = describeRipTitle(title, ripTitleChoice);
+                  const ticked = ripTitlePicks.includes(title.title_id);
+                  return (
+                    <label key={title.title_id} className={`version-option${ticked ? " selected" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={ticked}
+                        onChange={() => setRipTitlePicks((picks) => toggleRipTitlePick(picks, title.title_id))}
+                      />
+                      <span>
+                        <strong>{info.length}</strong> <span className="version-meta">title {title.title_id}</span>
+                        <span className="version-meta">{info.details}</span>
+                        {info.hint ? <span className="version-hint">{info.hint}</span> : null}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="review-banner-actions">
+              <button
+                className="primary-button"
+                disabled={busyAction !== null || ripTitlePicks.length === 0 || !selectedJobId}
+                onClick={() =>
+                  selectedJobId &&
+                  ripTitlePicks.length > 0 &&
+                  void runAction("Rip titles", async () => {
+                    await chooseRipTitles(selectedJobId, ripTitlePicks);
+                    await resumePipeline(selectedJobId);
+                  })
+                }
+              >
+                Rip {ripTitlePicks.length} title{ripTitlePicks.length === 1 ? "" : "s"}
+              </button>
+            </div>
+          </div>
+        ) : null}
         {!showSettingsTab && titleVersions?.pending ? (
           <div className="review-banner version-picker">
             <div>
@@ -2499,9 +2555,11 @@ export default function App() {
                         >
                           <option value="auto">Only what is needed (recommended)</option>
                           <option value="all">Every title on the disc</option>
+                          <option value="ask">Let me choose for each disc</option>
                         </select>
                         <small>
                           Auto skips trailers, logos, and "play all" tracks, which is usually most of a disc.
+                          "Let me choose" scans the disc first and waits for you to tick the titles.
                         </small>
                       </label>
                       <label>
