@@ -5,6 +5,7 @@ export type JobStatus =
   | "mapping"
   | "splitting"
   | "renaming"
+  | "transcoding"
   | "copying"
   | "done"
   | "error";

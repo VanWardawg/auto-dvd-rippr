@@ -664,6 +664,7 @@ input::placeholder {
 .status-mapping,
 .status-splitting,
 .status-renaming,
+.status-transcoding,
 .status-copying {
   background: var(--accent-soft);
   color: var(--accent-text);

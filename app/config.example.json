@@ -27,5 +27,13 @@
   "rip_drive_retries": 8,
   "rip_drive_retry_minutes": 2,
   "notify_webhook_url": "",
+  "transcode_enabled": false,
+  "transcode_video_codec": "libx265",
+  "transcode_quality": 20,
+  "transcode_preset": "medium",
+  "transcode_container": "mkv",
+  "transcode_deinterlace": false,
+  "transcode_extra_args": "",
+  "transcode_stall_timeout_seconds": 600,
   "show_overrides": {}
 }

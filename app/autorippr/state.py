@@ -14,6 +14,7 @@ ALL_STATUSES = (
     "mapping",
     "splitting",
     "renaming",
+    "transcoding",
     "copying",
     "done",
     "error",
@@ -36,7 +37,9 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "identifying": {"mapping", "renaming", "ripping", "error"},
     "mapping": {"splitting", "renaming", "error"},
     "splitting": {"renaming", "error"},
-    "renaming": {"copying", "error"},
+    "renaming": {"transcoding", "copying", "error"},
+    # Optional: renaming goes straight to copying when transcoding is off.
+    "transcoding": {"copying", "error"},
     "copying": {"done", "error"},
     "done": set(),
     # Retrying an errored job re-enters at the stage it failed in, rather than
@@ -44,7 +47,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     # during the copy) must not force a fresh rip of a disc that already
     # succeeded. pipeline._infer_resume_stage decides which stage that is from
     # the artifacts on record.
-    "error": {"queued", "ripping", "identifying", "mapping", "splitting", "renaming", "copying"},
+    "error": {"queued", "ripping", "identifying", "mapping", "splitting", "renaming", "transcoding", "copying"},
 }
 
 

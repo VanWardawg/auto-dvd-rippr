@@ -202,8 +202,8 @@ def _build_progress_state(
     """
     status = str(job.get("status") or "queued")
     media_type = str(job.get("media_type") or "movie")
-    movie_stages = ["queued", "ripping", "identifying", "renaming", "copying", "done"]
-    tv_stages = ["queued", "ripping", "identifying", "mapping", "splitting", "renaming", "copying", "done"]
+    movie_stages = ["queued", "ripping", "identifying", "renaming", "transcoding", "copying", "done"]
+    tv_stages = ["queued", "ripping", "identifying", "mapping", "splitting", "renaming", "transcoding", "copying", "done"]
     stage_order = movie_stages if media_type == "movie" else tv_stages
     current_index = stage_order.index(status) if status in stage_order else 0
     overall_fraction = current_index / max(1, (len(stage_order) - 1))
@@ -240,6 +240,28 @@ def _build_progress_state(
                 "current_mb": current_mb,
                 "total_mb": total_mb,
                 "kind": "ripping",
+                "title_index": (row or {}).get("title_index"),
+                "title_count": (row or {}).get("title_count"),
+            }
+        )
+        return progress
+
+    if status == "transcoding":
+        # Encoding can take longer than the rip, so give it real motion on the
+        # bar between where renaming left off and where copying starts.
+        stage_fraction = _progress_fraction(row) or 0.0
+        start = overall_fraction
+        end = 0.85 if media_type == "movie" else 0.92
+        progress.update(
+            {
+                "overall_fraction": start + max(0.0, end - start) * stage_fraction,
+                "stage_fraction": stage_fraction,
+                "detail": (row or {}).get("detail") or "Transcoding in progress",
+                "eta_seconds": _progress_float(row, "eta_seconds"),
+                # rate_per_second holds the encode speed (e.g. 2.4x), not MB/s;
+                # the detail line already shows it.
+                "rate_mb_s": None,
+                "kind": "transcoding",
                 "title_index": (row or {}).get("title_index"),
                 "title_count": (row or {}).get("title_count"),
             }
@@ -693,6 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
             "mapping",
             "splitting",
             "renaming",
+            "transcoding",
             "copying",
             "done",
             "error",
@@ -1524,7 +1547,7 @@ def main() -> int:
             result = finalize_job_outputs(conn, cfg, args.job_id)
             current = get_job(conn, args.job_id)
             if current and current["status"] == "renaming":
-                transition_job(conn, args.job_id, "copying")
+                transition_job(conn, args.job_id, "transcoding" if cfg.transcode_enabled else "copying")
             print(json.dumps(result, indent=2))
             return 0
         except (NamingError, InvalidTransitionError) as exc:
