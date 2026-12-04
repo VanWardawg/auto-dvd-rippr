@@ -18,7 +18,7 @@
   "max_episode_minutes": 90.0,
   "rip_title_selection": "auto",
   "rip_min_title_seconds": 120,
-  "disc_scan_timeout_seconds": 300,
+  "disc_scan_timeout_seconds": 600,
   "eject_after_rip": false,
   "verify_transfers": false,
   "clear_local_after_transfer": false,

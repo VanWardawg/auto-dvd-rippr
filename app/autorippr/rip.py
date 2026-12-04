@@ -973,24 +973,71 @@ def _log_open_retry(conn, job_id: str, what: str, attempt: int) -> None:
     conn.commit()
 
 
+def _log_scan_timeout(conn, job_id: str, attempt: int, limit: int, next_limit: int) -> None:
+    append_job_log(
+        conn=conn,
+        job_id=job_id,
+        level="WARNING",
+        message=(
+            f"The disc scan was still running after {limit}s and was stopped (attempt {attempt} of "
+            f"{DISC_OPEN_ATTEMPTS}). Some drives take several minutes to open a copy-protected disc; "
+            f"trying again with {next_limit}s."
+        ),
+        from_status=None,
+        to_status=None,
+    )
+    conn.commit()
+
+
+# The first line of the text a timed-out scan returns, followed by its limit.
+SCAN_TIMED_OUT_MARKER = "SCAN_TIMED_OUT_AFTER_SECONDS:"
+# A scan that times out with a doubled limit too is not going to finish.
+MAX_SCAN_TIMEOUTS = 2
+
+
+def _scan_timed_out(text: str) -> bool:
+    return text.startswith(SCAN_TIMED_OUT_MARKER)
+
+
+def _scan_limit_seconds(text: str) -> int:
+    first_line = text.split("\n", 1)[0]
+    try:
+        return int(first_line[len(SCAN_TIMED_OUT_MARKER):].strip())
+    except ValueError:
+        return 0
+
+
 def _scan_disc_with_retries(
     conn, cfg: AppConfig, job_id: str, source_spec: str, optical_drive: str | None
 ) -> tuple[str, dict[int, dict[str, Any]]]:
     """
     The disc-info scan, retried while the drive fails to open the disc.
 
-    A scan that failed or timed out returns no text; one that ran but could not
-    open the disc returns MakeMKV's output with "Failed to open disc". Both are
-    retried. A scan that opened the disc and found nothing is an answer, not a
-    failure, and is returned at once.
+    A scan that failed returns no text; one that ran but could not open the
+    disc returns MakeMKV's output with "Failed to open disc". Both are retried
+    after a pause. A scan that timed out was still working, so it is retried
+    with double the time, and given up on after a second timeout -- the text
+    it returns starts with SCAN_TIMED_OUT_MARKER. A scan that opened the disc
+    and found nothing is an answer, not a failure, and is returned at once.
     """
+    limit = _disc_scan_timeout_seconds(cfg, optical_drive)
+    timeouts = 0
     for attempt in range(1, DISC_OPEN_ATTEMPTS + 1):
         text, by_title = _read_makemkv_disc_info(
             makemkv_path=cfg.makemkv_path,
             source_spec=source_spec,
-            timeout_seconds=_disc_scan_timeout_seconds(cfg, optical_drive),
+            timeout_seconds=limit,
             min_title_seconds=cfg.rip_min_title_seconds,
         )
+        if _scan_timed_out(text):
+            timeouts += 1
+            next_limit = int(min(limit * 2, cfg.rip_timeout_seconds))
+            if timeouts >= MAX_SCAN_TIMEOUTS or attempt == DISC_OPEN_ATTEMPTS or next_limit <= limit:
+                return text, {}
+            _log_scan_timeout(conn, job_id, attempt, limit, next_limit)
+            limit = next_limit
+            _wait_for_drive(conn, job_id, DISC_OPEN_RETRY_DELAY_SECONDS)
+            continue
         opened = bool(text) and not _could_not_open_disc(text)
         if by_title or opened or attempt == DISC_OPEN_ATTEMPTS or _needs_registration(text):
             return text, by_title
@@ -1260,7 +1307,7 @@ def _disc_info_for_rip(
     disc_info_text, disc_info_by_title = _scan_disc_with_retries(
         conn, cfg, job_id, source_spec, optical_drive
     )
-    if disc_info_text:
+    if disc_info_text and not _scan_timed_out(disc_info_text):
         disc_info_log = log_dir / "makemkv_disc_info.log"
         disc_info_log.write_text(disc_info_text, encoding="utf-8")
         if _could_not_open_disc(disc_info_text):
@@ -1277,12 +1324,29 @@ def _disc_info_for_rip(
         )
         if disc_info_by_title:
             _remember_disc_scan(cfg, log_dir, disc)
+    elif _scan_timed_out(disc_info_text):
+        _forget_disc_scan(log_dir)
+        (log_dir / "makemkv_disc_info.log").write_text(disc_info_text, encoding="utf-8")
+        append_job_log(
+            conn=conn,
+            job_id=job_id,
+            level="WARNING",
+            message=(
+                f"The disc scan was still running after {_scan_limit_seconds(disc_info_text)}s and was "
+                "stopped, so the titles could not be listed. If this drive is slow to open discs, "
+                "raise disc_scan_timeout_seconds in the config."
+            ),
+            from_status=None,
+            to_status=None,
+        )
+        conn.commit()
+        return {}
     else:
         append_job_log(
             conn=conn,
             job_id=job_id,
             level="WARNING",
-            message="Disc-info scan unavailable/timed out; continuing with rip.",
+            message="Disc-info scan unavailable; continuing with rip.",
             from_status=None,
             to_status=None,
         )
@@ -1376,11 +1440,13 @@ def _disc_scan_timeout_seconds(cfg: AppConfig, optical_drive: str | None) -> int
     """
     How long to allow the pre-rip disc scan.
 
-    A DVD scan finishes in seconds. A Blu-ray scan routinely takes one to three
-    minutes because MakeMKV has to walk the playlist structure -- the previous
-    45s cap meant Blu-ray scans timed out, which silently discarded all title
-    metadata and forced a rip-everything fallback on exactly the discs where
-    ripping everything is most expensive.
+    A Blu-ray scan routinely takes one to three minutes because MakeMKV has to
+    walk the playlist structure -- the previous 45s cap meant Blu-ray scans
+    timed out, which silently discarded all title metadata and forced a
+    rip-everything fallback on exactly the discs where ripping everything is
+    most expensive. Copy-protected DVDs can be slower still: a slim laptop
+    drive reading at 1x took about five minutes to open an Arrested
+    Development DVD, so a 300s limit cut off every scan just short.
     """
     return int(min(cfg.rip_timeout_seconds, cfg.disc_scan_timeout_seconds))
 
@@ -2105,7 +2171,17 @@ def _read_makemkv_disc_info(
             timeout=timeout_seconds,
             check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired as exc:
+        # Not a failure to open: the scan was still working when stopped. The
+        # caller needs to tell the two apart -- retrying a timeout with the
+        # same limit just repeats it, and blaming the disc sends people off
+        # cleaning one that reads fine.
+        partial = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+        return (
+            f"{SCAN_TIMED_OUT_MARKER} {timeout_seconds}\n"
+            f"COMMAND: {' '.join(cmd)}\n\nSTDOUT (until stopped):\n{partial}\n"
+        ), {}
+    except OSError:
         return "", {}
     if proc.returncode != 0:
         # A failed scan is not the same as a disc with no titles. Returning

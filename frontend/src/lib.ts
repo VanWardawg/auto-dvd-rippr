@@ -538,6 +538,7 @@ export function buildConfigDraft(config?: Record<string, unknown> | null) {
     rip_drive_retry_minutes: String(source.rip_drive_retry_minutes ?? 2),
     rip_auto_retries: String(source.rip_auto_retries ?? 1),
     rip_stall_timeout_minutes: String(Math.round(Number(source.rip_stall_timeout_seconds ?? 900) / 60)),
+    disc_scan_timeout_minutes: String(Math.round(Number(source.disc_scan_timeout_seconds ?? 600) / 60)),
   };
 }
 
@@ -570,6 +571,13 @@ export function coerceConfigDraft(draft: Record<string, string>): Record<string,
     const minutes = Number.parseInt(String(coerced.rip_stall_timeout_minutes), 10);
     coerced.rip_stall_timeout_seconds = Number.isFinite(minutes) && minutes >= 0 ? minutes * 60 : 900;
     delete coerced.rip_stall_timeout_minutes;
+  }
+  // Same for the disc scan, except 0 is not "no limit": a scan with no time
+  // at all would always fail, so a blank, zero or mistyped value keeps the default.
+  if ("disc_scan_timeout_minutes" in coerced) {
+    const minutes = Number.parseInt(String(coerced.disc_scan_timeout_minutes), 10);
+    coerced.disc_scan_timeout_seconds = Number.isFinite(minutes) && minutes > 0 ? minutes * 60 : 600;
+    delete coerced.disc_scan_timeout_minutes;
   }
   for (const key of BOOLEAN_CONFIG_KEYS) {
     if (key in coerced) {
