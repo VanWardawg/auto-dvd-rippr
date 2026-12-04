@@ -52,6 +52,7 @@ a `#[tauri::command]` in `main.rs` that shells to it → add a wrapper in
 | `mapper.py` | Title→episode mapping, DVD menu analysis, OCR (largest file) |
 | `splitter.py` | Splitting combined episodes on chapter boundaries |
 | `naming.py` | Plex naming and local finalization |
+| `transcode.py` | Optional ffmpeg re-encode of finalized files before the NAS copy |
 | `transfer.py` | NAS copy with retries and checksums |
 | `job_ops.py` | Delete/cancel/clear/remap operations |
 | `notify.py` | Optional webhook POST when a job needs a person, fails, or finishes |
@@ -62,9 +63,10 @@ Defined in `state.py` and strictly enforced — `transition_job` raises
 `InvalidTransitionError` on an illegal move.
 
 ```
-movie:  queued -> ripping -> identifying -> renaming -> copying -> done
-tv:     queued -> identifying -> ripping -> mapping -> splitting -> renaming -> copying -> done
+movie:  queued -> ripping -> identifying -> renaming -> [transcoding] -> copying -> done
+tv:     queued -> identifying -> ripping -> mapping -> splitting -> renaming -> [transcoding] -> copying -> done
                                                     \-> renaming (nothing needs splitting)
+[transcoding] only when transcode_enabled; otherwise renaming -> copying.
 any active state -> error -> <the stage it failed in> (retry)
 ```
 

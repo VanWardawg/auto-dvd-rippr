@@ -23,8 +23,8 @@ import type {
   TmdbCandidate,
 } from "./types";
 
-export const TV_PIPELINE_STAGES: JobStatus[] = ["queued", "identifying", "ripping", "mapping", "splitting", "renaming", "copying", "done"];
-export const MOVIE_PIPELINE_STAGES: JobStatus[] = ["queued", "ripping", "identifying", "renaming", "copying", "done"];
+export const TV_PIPELINE_STAGES: JobStatus[] = ["queued", "identifying", "ripping", "mapping", "splitting", "renaming", "transcoding", "copying", "done"];
+export const MOVIE_PIPELINE_STAGES: JobStatus[] = ["queued", "ripping", "identifying", "renaming", "transcoding", "copying", "done"];
 
 export type GuidedReviewRowDraft = {
   mappingId: string;
@@ -538,6 +538,14 @@ export function buildConfigDraft(config?: Record<string, unknown> | null) {
     rip_drive_retry_minutes: String(source.rip_drive_retry_minutes ?? 2),
     rip_auto_retries: String(source.rip_auto_retries ?? 1),
     rip_stall_timeout_minutes: String(Math.round(Number(source.rip_stall_timeout_seconds ?? 900) / 60)),
+    transcode_enabled: String(source.transcode_enabled ?? false),
+    transcode_video_codec: String(source.transcode_video_codec ?? "libx265"),
+    transcode_quality: String(source.transcode_quality ?? 20),
+    transcode_preset: String(source.transcode_preset ?? "medium"),
+    transcode_container: String(source.transcode_container ?? "mkv"),
+    transcode_deinterlace: String(source.transcode_deinterlace ?? false),
+    transcode_extra_args: String(source.transcode_extra_args ?? ""),
+    transcode_stall_timeout_seconds: String(source.transcode_stall_timeout_seconds ?? 600),
   };
 }
 
@@ -548,13 +556,21 @@ export function buildConfigDraft(config?: Record<string, unknown> | null) {
  * back before saving -- otherwise the JSON stores "false", which is truthy on
  * the Python side.
  */
-export const BOOLEAN_CONFIG_KEYS = ["eject_after_rip", "verify_transfers", "clear_local_after_transfer"];
+export const BOOLEAN_CONFIG_KEYS = [
+  "eject_after_rip",
+  "verify_transfers",
+  "clear_local_after_transfer",
+  "transcode_enabled",
+  "transcode_deinterlace",
+];
 
 /** Whole-number settings; a blank or mistyped field falls back to its default. */
 export const NUMERIC_CONFIG_DEFAULTS: Record<string, number> = {
   rip_drive_retries: 8,
   rip_drive_retry_minutes: 2,
   rip_auto_retries: 1,
+  transcode_quality: 20,
+  transcode_stall_timeout_seconds: 600,
 };
 
 export function coerceConfigDraft(draft: Record<string, string>): Record<string, unknown> {

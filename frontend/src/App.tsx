@@ -975,7 +975,7 @@ export default function App() {
     snapshot &&
       !reviewNeeded &&
       !snapshot.job.awaiting_review &&
-      ["queued", "ripping", "identifying", "mapping", "splitting", "renaming", "copying"].includes(
+      ["queued", "ripping", "identifying", "mapping", "splitting", "renaming", "transcoding", "copying"].includes(
         snapshot.job.status,
       ),
   );
@@ -1226,6 +1226,7 @@ export default function App() {
           keys.push("override-split", "resume");
           break;
         case "renaming":
+        case "transcoding":
         case "copying":
           keys.push("resume");
           break;
@@ -2549,6 +2550,65 @@ export default function App() {
                           Every copy records a SHA-256 either way. Verifying reads the file back off the
                           NAS to compare it, which roughly doubles transfer time.
                         </small>
+                      </label>
+                      <label>
+                        <span>Transcode before copying</span>
+                        <select
+                          value={configDraft.transcode_enabled ?? "false"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, transcode_enabled: e.target.value }))}
+                        >
+                          <option value="false">Copy the rip as-is</option>
+                          <option value="true">Re-encode with ffmpeg first</option>
+                        </select>
+                        <small>
+                          Shrinks a DVD rip three to five times before it goes to the NAS. A CPU encode
+                          takes longer than the rip; a GPU encoder is much faster.
+                        </small>
+                      </label>
+                      <label>
+                        <span>Video encoder</span>
+                        <select
+                          value={configDraft.transcode_video_codec ?? "libx265"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, transcode_video_codec: e.target.value }))}
+                        >
+                          <option value="libx265">HEVC, CPU (libx265, best quality per GB)</option>
+                          <option value="hevc_nvenc">HEVC, NVIDIA GPU (fast)</option>
+                          <option value="hevc_qsv">HEVC, Intel Quick Sync (fast)</option>
+                          <option value="hevc_amf">HEVC, AMD GPU (fast)</option>
+                          <option value="h264_qsv">H.264, Intel Quick Sync (fast, plays everywhere)</option>
+                          <option value="libx264">H.264, CPU (plays everywhere)</option>
+                        </select>
+                      </label>
+                      <label>
+                        <span>Transcode quality (CRF / CQ)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={51}
+                          value={configDraft.transcode_quality ?? "20"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, transcode_quality: e.target.value }))}
+                        />
+                        <small>Lower is better and larger. 18-22 suits DVDs.</small>
+                      </label>
+                      <label>
+                        <span>Transcode container</span>
+                        <select
+                          value={configDraft.transcode_container ?? "mkv"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, transcode_container: e.target.value }))}
+                        >
+                          <option value="mkv">MKV (keeps all audio and subtitles)</option>
+                          <option value="mp4">MP4 (drops DVD subtitles)</option>
+                        </select>
+                      </label>
+                      <label>
+                        <span>Deinterlace when transcoding</span>
+                        <select
+                          value={configDraft.transcode_deinterlace ?? "false"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, transcode_deinterlace: e.target.value }))}
+                        >
+                          <option value="false">Off (films)</option>
+                          <option value="true">On (interlaced TV discs)</option>
+                        </select>
                       </label>
                       <label>
                         <span>Retries when the drive loses the disc</span>

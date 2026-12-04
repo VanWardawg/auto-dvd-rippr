@@ -29,6 +29,7 @@ VALID_LIBRARY_TYPES = {"tv", "movies", "both"}
 VALID_ORDER_MODES = {"aired", "dvd", "absolute"}
 VALID_COLLISION_POLICIES = {"skip", "overwrite"}
 VALID_TITLE_SELECTION_MODES = {"auto", "all"}
+VALID_TRANSCODE_CONTAINERS = {"mkv", "mp4"}
 
 
 class ConfigError(ValueError):
@@ -147,6 +148,28 @@ class AppConfig:
     # finishes. Empty means no notifications. The URL is a secret: see
     # notify.py.
     notify_webhook_url: str = ""
+    # Re-encode finalized files before the NAS copy. Off by default: an encode
+    # takes far longer than the rip, and the right settings depend on the
+    # machine (a GPU encoder is ten times faster than libx265).
+    transcode_enabled: bool = False
+    # Any ffmpeg video encoder: libx265, libx264, libsvtav1, hevc_nvenc,
+    # hevc_qsv, hevc_amf, ...
+    transcode_video_codec: str = "libx265"
+    # CRF for software encoders, CQ / global_quality for hardware. Lower is
+    # better and bigger. 18-22 is visually lossless for DVD sources with x265.
+    transcode_quality: int = 20
+    # Encoder speed preset. Empty leaves it to the encoder's default.
+    transcode_preset: str = "medium"
+    # mkv keeps every audio and subtitle track. mp4 drops DVD subtitles,
+    # because MP4 cannot carry bitmap subtitles.
+    transcode_container: str = "mkv"
+    # Deinterlace frames flagged as interlaced (bwdif). Leave off for film
+    # content; turn on for interlaced TV discs.
+    transcode_deinterlace: bool = False
+    # Extra ffmpeg output arguments, appended as-is, e.g. "-x265-params pools=4".
+    transcode_extra_args: str = ""
+    # Stop an encode that has not advanced for this long. 0 turns it off.
+    transcode_stall_timeout_seconds: int = 600
 
 
 def load_config(config_path: str) -> AppConfig:
@@ -205,6 +228,12 @@ def load_config(config_path: str) -> AppConfig:
             "Invalid rip_title_selection. Expected one of: auto, all."
         )
 
+    transcode_container = str(merged.get("transcode_container", "mkv")).strip().lower()
+    if transcode_container not in VALID_TRANSCODE_CONTAINERS:
+        raise ConfigError(
+            "Invalid transcode_container. Expected one of: mkv, mp4."
+        )
+
     staging_root = str(merged["staging_root"]).strip()
     db_path = str(merged.get("db_path") or Path(staging_root) / "autorippr.db")
     log_path = str(merged.get("log_path") or Path(staging_root) / "autorippr.log")
@@ -239,5 +268,13 @@ def load_config(config_path: str) -> AppConfig:
         rip_drive_retries=_as_int(merged.get("rip_drive_retries", 8), 8),
         rip_drive_retry_minutes=_as_int(merged.get("rip_drive_retry_minutes", 2), 2, minimum=1),
         notify_webhook_url=str(merged.get("notify_webhook_url") or "").strip(),
+        transcode_enabled=_as_bool(merged.get("transcode_enabled"), False),
+        transcode_video_codec=str(merged.get("transcode_video_codec") or "libx265").strip(),
+        transcode_quality=_as_int(merged.get("transcode_quality", 20), 20),
+        transcode_preset=str(merged.get("transcode_preset", "medium") or "").strip(),
+        transcode_container=transcode_container,
+        transcode_deinterlace=_as_bool(merged.get("transcode_deinterlace"), False),
+        transcode_extra_args=str(merged.get("transcode_extra_args") or "").strip(),
+        transcode_stall_timeout_seconds=_as_int(merged.get("transcode_stall_timeout_seconds", 600), 600),
     )
 
