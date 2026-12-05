@@ -211,7 +211,7 @@ CREATE TABLE IF NOT EXISTS job_progress (
 # writing progress at the same time. Gating on PRAGMA user_version means the
 # DDL runs once per schema change instead. Forget to bump it and your new
 # table will not appear on existing databases.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def open_db(db_path: str) -> sqlite3.Connection:
@@ -258,6 +258,10 @@ def _apply_best_effort_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE jobs ADD COLUMN movie_mode TEXT NOT NULL DEFAULT 'single'")
     if "optical_drive" not in columns:
         conn.execute("ALTER TABLE jobs ADD COLUMN optical_drive TEXT")
+    if "disc_released_at" not in columns:
+        # Set when the job ejects its disc. From then on the drive belongs to
+        # whatever goes in next, and nothing may read it as this job's disc.
+        conn.execute("ALTER TABLE jobs ADD COLUMN disc_released_at TEXT")
     if "season_number" not in columns:
         conn.execute("ALTER TABLE jobs ADD COLUMN season_number INTEGER")
     if "episode_range_start" not in columns:

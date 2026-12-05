@@ -1,10 +1,11 @@
 import json
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .config import AppConfig
-from .mapper import MappingError, analyze_dvd_menu, map_job_episodes
+from .mapper import MappingError, StaleMappingError, analyze_dvd_menu, map_job_episodes
 from .job_ops import purge_local_files
 from .joblock import JobAlreadyRunningError, job_run_lock
 from .logger import get_logger
@@ -98,6 +99,15 @@ def release_disc(conn, cfg: AppConfig, job_id: str, *, reason: str) -> bool:
     job = get_job(conn, job_id) or {}
     drive = job.get("optical_drive")
     ejected = eject_drive(drive)
+    if ejected:
+        # The next disc can now go into this same drive. Anything that later
+        # reads "this job's disc" (OCR in mapping) must know it is gone, or it
+        # reads the new disc instead -- which is what an Arrested Development
+        # job did to a Good Life disc mid-rip, hanging ffmpeg for five minutes.
+        conn.execute(
+            "UPDATE jobs SET disc_released_at = ? WHERE id = ?",
+            (datetime.now(timezone.utc).isoformat(), job_id),
+        )
     append_job_log(
         conn,
         job_id,
@@ -581,7 +591,16 @@ def _run_pipeline_for_job(conn, cfg: AppConfig, job_id: str, mock_rip: bool = Fa
                     set_awaiting_review(conn, job_id, True)
                     return {"status": "mapping", "needs_review": True}
                 else:
-                    mapped = map_job_episodes(conn, cfg, job_id)
+                    try:
+                        mapped = map_job_episodes(conn, cfg, job_id)
+                    except StaleMappingError:
+                        # Someone else's newer answer stands (a review saved
+                        # mid-run, or another process moved the job on). This
+                        # run has nothing to add and must not error the job.
+                        current = conn.execute(
+                            "SELECT status FROM jobs WHERE id = ?", (job_id,)
+                        ).fetchone()
+                        return {"status": current["status"] if current else None, "superseded": True}
                     if mapped["needs_review"]:
                         set_awaiting_review(conn, job_id, True)
                         return {"status": "mapping", "needs_review": True, "mapping": mapped}
