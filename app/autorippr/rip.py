@@ -250,6 +250,9 @@ def execute_rip_job(
     else:
         source_spec = _build_makemkv_source_spec(optical_drive, disc_index)
         _ensure_drive_available(conn, job_id, optical_drive)
+        # Ripping again means the disc is back in the drive.
+        conn.execute("UPDATE jobs SET disc_released_at = NULL WHERE id = ?", (job_id,))
+        conn.commit()
         removed = _clear_stale_rip_output(rip_output_dir)
         if removed:
             append_job_log(
