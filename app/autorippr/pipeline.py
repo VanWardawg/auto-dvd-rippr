@@ -14,6 +14,7 @@ from .rip import RipError, TitleChoiceNeeded, eject_drive, execute_rip_job, reco
 from .splitter import SplitError, execute_splits, plan_splits_for_job
 from .state import InvalidTransitionError, append_job_log, get_job, set_awaiting_review, transition_job
 from .tmdb import TmdbError, identify_job_with_tmdb
+from .transcode import TranscodeError, transcode_job_outputs
 from .transfer import TransferError, ensure_nas_available, transfer_job_outputs
 
 log = get_logger("pipeline")
@@ -24,7 +25,7 @@ def resume_incomplete_jobs(conn, cfg: AppConfig, mock_rip: bool = False) -> list
         """
         SELECT id, status
         FROM jobs
-        WHERE status IN ('queued', 'ripping', 'identifying', 'mapping', 'splitting', 'renaming', 'copying')
+        WHERE status IN ('queued', 'ripping', 'identifying', 'mapping', 'splitting', 'renaming', 'transcoding', 'copying')
         ORDER BY created_at ASC
         """
     ).fetchall()
@@ -148,10 +149,10 @@ def _capture_menu_artifacts_before_release(conn, cfg: AppConfig, job_id: str) ->
         conn.commit()
 
 
-def _resume_errored_job(conn, job) -> str:
+def _resume_errored_job(conn, job, cfg: AppConfig | None = None) -> str:
     """Move an errored job back to the stage it should retry from."""
     job_id = str(job["id"])
-    stage = _infer_resume_stage(conn, job)
+    stage = _infer_resume_stage(conn, job, cfg)
     append_job_log(
         conn,
         job_id,
@@ -191,7 +192,7 @@ def _outputs_cover_every_mapping(conn, job_id: str) -> bool:
     return outputs >= expected
 
 
-def _infer_resume_stage(conn, job) -> str:
+def _infer_resume_stage(conn, job, cfg: AppConfig | None = None) -> str:
     """
     Decide where a failed job should pick up, based on what it already produced.
 
@@ -221,6 +222,10 @@ def _infer_resume_stage(conn, job) -> str:
         # declared done, and the reclaim then deleted the other four rips.
         if not _outputs_cover_every_mapping(conn, job_id):
             return "renaming"
+        # Transcoding skips files already in the target codec, so sending a
+        # job back through it is cheap and covers a crash mid-encode.
+        if cfg is not None and cfg.transcode_enabled:
+            return "transcoding"
         return "copying"
 
     if not _job_has_rip_titles(conn, job_id):
@@ -426,7 +431,7 @@ def _run_pipeline_for_job(conn, cfg: AppConfig, job_id: str, mock_rip: bool = Fa
     if status == "error":
         # Without this, resuming an errored job matched no stage below and
         # returned silently, so the UI's Resume button did nothing at all.
-        status = _resume_errored_job(conn, job)
+        status = _resume_errored_job(conn, job, cfg)
         job = get_job(conn, job_id) or job
 
     try:
@@ -607,6 +612,15 @@ def _run_pipeline_for_job(conn, cfg: AppConfig, job_id: str, mock_rip: bool = Fa
 
         if status == "renaming":
             finalize_job_outputs(conn, cfg, job_id)
+            next_status = "transcoding" if cfg.transcode_enabled else "copying"
+            transition_job(conn, job_id, next_status)
+            status = next_status
+
+        if status == "transcoding":
+            # A job left here by a run made while transcoding was on, then
+            # resumed with it off, just carries on to the copy.
+            if cfg.transcode_enabled:
+                transcode_job_outputs(conn, cfg, job_id)
             transition_job(conn, job_id, "copying")
             status = "copying"
 
@@ -625,7 +639,7 @@ def _run_pipeline_for_job(conn, cfg: AppConfig, job_id: str, mock_rip: bool = Fa
         # Not a failure: the disc has several cuts of the movie and the job
         # waits, still in ripping with the disc in the drive, for a pick.
         return {"status": "ripping", "needs_review": True, "title_choice": str(exc)}
-    except (RipError, TmdbError, MappingError, SplitError, NamingError, TransferError) as exc:
+    except (RipError, TmdbError, MappingError, SplitError, NamingError, TranscodeError, TransferError) as exc:
         _transition_job_to_error_if_active(conn, job_id, str(exc))
         raise
     except BaseException as exc:
