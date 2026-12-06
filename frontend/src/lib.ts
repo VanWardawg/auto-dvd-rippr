@@ -522,6 +522,33 @@ export function normalizeStartRequest(form: StartJobRequest): StartJobRequest {
 export const DEFAULT_MOVIE_TEMPLATE = "{title_year}/{title_year}";
 export const DEFAULT_TV_TEMPLATE = "{show_year}/Season {season:02}/{show_year} - {episode_code} - {episode_title}";
 
+export type NameTemplatePreset = { id: string; label: string; template: string };
+
+/**
+ * Ready-made layouts for the Settings dropdowns. The first of each is the
+ * default; "custom" (not listed) means the person typed their own.
+ */
+export const NAME_TEMPLATE_PRESETS: Record<"movie" | "tv", NameTemplatePreset[]> = {
+  movie: [
+    { id: "folder", label: "Folder per film (default)", template: DEFAULT_MOVIE_TEMPLATE },
+    { id: "flat", label: "Straight into the films folder", template: "{title_year}" },
+    { id: "no-year", label: "Folder per film, no year", template: "{title}/{title}" },
+  ],
+  tv: [
+    { id: "full", label: "Show / Season / full name (default)", template: DEFAULT_TV_TEMPLATE },
+    { id: "short", label: "Show / Season / episode code and title", template: "{show_year}/Season {season:02}/{episode_code} - {episode_title}" },
+    { id: "no-title", label: "Show / Season / show and episode code", template: "{show_year}/Season {season:02}/{show_year} - {episode_code}" },
+    { id: "no-year", label: "Show / Season / full name, no year", template: "{show}/Season {season:02}/{show} - {episode_code} - {episode_title}" },
+  ],
+};
+
+/** Which preset a template is ("custom" if none); blank counts as the default. */
+export function nameTemplatePresetId(template: string, kind: "movie" | "tv"): string {
+  const presets = NAME_TEMPLATE_PRESETS[kind];
+  const wanted = template.trim() || presets[0].template;
+  return presets.find((preset) => preset.template === wanted)?.id ?? "custom";
+}
+
 const TEMPLATE_EXAMPLES: Record<"movie" | "tv", Record<string, string | number>> = {
   movie: { title: "Home Alone", year: 1990, title_year: "Home Alone (1990)" },
   tv: {

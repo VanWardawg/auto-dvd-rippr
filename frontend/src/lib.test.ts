@@ -48,6 +48,8 @@ import {
   discNumberFromLabel,
   DEFAULT_MOVIE_TEMPLATE,
   previewNameTemplate,
+  NAME_TEMPLATE_PRESETS,
+  nameTemplatePresetId,
 } from "./lib";
 import type { EpisodeMapping, JobLog, MovieSlotSource, SelectedMovieSlot, StartJobRequest } from "./types";
 
@@ -860,5 +862,25 @@ describe("previewNameTemplate", () => {
   it("declines to guess at a template it cannot fill in", () => {
     expect(previewNameTemplate("{show}/{episode_name}", "tv")).toBeNull();
     expect(previewNameTemplate("{title", "movie")).toBeNull();
+  });
+});
+
+describe("naming presets", () => {
+  it("every preset previews, so none would be rejected for a typo", () => {
+    for (const kind of ["movie", "tv"] as const) {
+      for (const preset of NAME_TEMPLATE_PRESETS[kind]) {
+        expect(previewNameTemplate(preset.template, kind), preset.id).not.toBeNull();
+      }
+    }
+  });
+
+  it("the first preset is the default, and a blank template picks it", () => {
+    expect(nameTemplatePresetId("", "movie")).toBe(NAME_TEMPLATE_PRESETS.movie[0].id);
+    expect(nameTemplatePresetId(NAME_TEMPLATE_PRESETS.tv[0].template + " ", "tv")).toBe(NAME_TEMPLATE_PRESETS.tv[0].id);
+  });
+
+  it("recognises a preset and calls anything else custom", () => {
+    expect(nameTemplatePresetId("{title_year}", "movie")).toBe("flat");
+    expect(nameTemplatePresetId("{show}/{episode}", "tv")).toBe("custom");
   });
 });
