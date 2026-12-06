@@ -846,16 +846,16 @@ describe("multi-version discs", () => {
 
 describe("previewNameTemplate", () => {
   it("previews the default layouts the backend writes", () => {
-    expect(previewNameTemplate("", "movie")).toBe("Home Alone (1990)\\Home Alone (1990).mkv");
+    expect(previewNameTemplate("", "movie")).toBe("Example Film (2001)\\Example Film (2001).mkv");
     expect(previewNameTemplate("", "tv")).toBe(
-      "The Good Life (1975)\\Season 03\\The Good Life (1975) - s03e05 - The Wind-Break War.mkv",
+      "Example Show (1999)\\Season 03\\Example Show (1999) - s03e05 - Episode Title.mkv",
     );
   });
 
   it("previews a custom layout, with padding", () => {
-    expect(previewNameTemplate("{title_year}", "movie")).toBe("Home Alone (1990).mkv");
+    expect(previewNameTemplate("{title_year}", "movie")).toBe("Example Film (2001).mkv");
     expect(previewNameTemplate("{show}/S{season}/{show}_{season:02}_{episode:02}", "tv")).toBe(
-      "The Good Life\\S3\\The Good Life_03_05.mkv",
+      "Example Show\\S3\\Example Show_03_05.mkv",
     );
   });
 

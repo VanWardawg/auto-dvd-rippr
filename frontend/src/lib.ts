@@ -550,16 +550,16 @@ export function nameTemplatePresetId(template: string, kind: "movie" | "tv"): st
 }
 
 const TEMPLATE_EXAMPLES: Record<"movie" | "tv", Record<string, string | number>> = {
-  movie: { title: "Home Alone", year: 1990, title_year: "Home Alone (1990)" },
+  movie: { title: "Example Film", year: 2001, title_year: "Example Film (2001)" },
   tv: {
-    show: "The Good Life",
-    year: 1975,
-    show_year: "The Good Life (1975)",
+    show: "Example Show",
+    year: 1999,
+    show_year: "Example Show (1999)",
     season: 3,
     episode: 5,
     episode_end: 5,
     episode_code: "s03e05",
-    episode_title: "The Wind-Break War",
+    episode_title: "Episode Title",
   },
 };
 
