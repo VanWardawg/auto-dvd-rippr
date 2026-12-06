@@ -9,7 +9,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from autorippr.config import ConfigError, load_config
+from autorippr.config import ConfigError, library_root, load_config
 from autorippr.db import open_db
 from autorippr.logger import configure_logging, get_logger
 from autorippr.notify import EVENT_TEST, send_notification
@@ -264,8 +264,7 @@ def _build_progress_state(
                 continue
             try:
                 relative = local_path.relative_to(finalize_root)
-                base = "Movies" if media_type == "movie" else "TVShows"
-                temp_dest = Path(cfg.nas_root) / base / relative
+                temp_dest = library_root(cfg, media_type) / relative
                 temp_path = temp_dest.with_suffix(temp_dest.suffix + ".part")
                 if temp_path.exists():
                     copied_bytes += temp_path.stat().st_size

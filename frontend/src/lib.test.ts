@@ -46,6 +46,10 @@ import {
   suggestEpisodeRange,
   seasonFromLabel,
   discNumberFromLabel,
+  DEFAULT_MOVIE_TEMPLATE,
+  previewNameTemplate,
+  NAME_TEMPLATE_PRESETS,
+  nameTemplatePresetId,
 } from "./lib";
 import type { EpisodeMapping, JobLog, MovieSlotSource, SelectedMovieSlot, StartJobRequest } from "./types";
 
@@ -248,6 +252,18 @@ describe("config draft coercion", () => {
     const draft = buildConfigDraft({ nas_root: "Y:\\", eject_after_rip: true });
     expect(draft.nas_root).toBe("Y:\\");
     expect(coerceConfigDraft(draft).eject_after_rip).toBe(true);
+  });
+
+  it("shows the library folders an older config implies, and keeps custom ones", () => {
+    expect(buildConfigDraft({}).nas_tv_folder).toBe("TVShows");
+    expect(buildConfigDraft({}).nas_movies_folder).toBe("Movies");
+    const draft = buildConfigDraft({ nas_tv_folder: "TV", nas_movies_folder: "Y:\\Films" });
+    expect(coerceConfigDraft(draft)).toMatchObject({ nas_tv_folder: "TV", nas_movies_folder: "Y:\\Films" });
+  });
+
+  it("fills older configs in with the default naming templates", () => {
+    expect(buildConfigDraft({}).movie_name_template).toBe(DEFAULT_MOVIE_TEMPLATE);
+    expect(buildConfigDraft({ tv_name_template: "{show}/{episode}" }).tv_name_template).toBe("{show}/{episode}");
   });
 
   it("an absent config yields a usable empty draft rather than crashing", () => {
@@ -827,3 +843,44 @@ describe("multi-version discs", () => {
   });
 });
 
+
+describe("previewNameTemplate", () => {
+  it("previews the default layouts the backend writes", () => {
+    expect(previewNameTemplate("", "movie")).toBe("Example Film (2001)\\Example Film (2001).mkv");
+    expect(previewNameTemplate("", "tv")).toBe(
+      "Example Show (1999)\\Season 03\\Example Show (1999) - s03e05 - Episode Title.mkv",
+    );
+  });
+
+  it("previews a custom layout, with padding", () => {
+    expect(previewNameTemplate("{title_year}", "movie")).toBe("Example Film (2001).mkv");
+    expect(previewNameTemplate("{show}/S{season}/{show}_{season:02}_{episode:02}", "tv")).toBe(
+      "Example Show\\S3\\Example Show_03_05.mkv",
+    );
+  });
+
+  it("declines to guess at a template it cannot fill in", () => {
+    expect(previewNameTemplate("{show}/{episode_name}", "tv")).toBeNull();
+    expect(previewNameTemplate("{title", "movie")).toBeNull();
+  });
+});
+
+describe("naming presets", () => {
+  it("every preset previews, so none would be rejected for a typo", () => {
+    for (const kind of ["movie", "tv"] as const) {
+      for (const preset of NAME_TEMPLATE_PRESETS[kind]) {
+        expect(previewNameTemplate(preset.template, kind), preset.id).not.toBeNull();
+      }
+    }
+  });
+
+  it("the first preset is the default, and a blank template picks it", () => {
+    expect(nameTemplatePresetId("", "movie")).toBe(NAME_TEMPLATE_PRESETS.movie[0].id);
+    expect(nameTemplatePresetId(NAME_TEMPLATE_PRESETS.tv[0].template + " ", "tv")).toBe(NAME_TEMPLATE_PRESETS.tv[0].id);
+  });
+
+  it("recognises a preset and calls anything else custom", () => {
+    expect(nameTemplatePresetId("{title_year}", "movie")).toBe("flat");
+    expect(nameTemplatePresetId("{show}/{episode}", "tv")).toBe("custom");
+  });
+});

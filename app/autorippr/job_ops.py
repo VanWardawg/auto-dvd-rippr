@@ -6,7 +6,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .config import AppConfig
+from .config import AppConfig, library_root
+from .naming import movie_relative_path
 from .state import append_job_log
 
 
@@ -330,7 +331,7 @@ def remap_job_remote_output(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]
     if not selected_media:
         raise JobDeleteError("No selected movie metadata found for remote remap.")
 
-    dest_path = _build_movie_remote_path(cfg.nas_root, str(selected_media["title"] or ""), selected_media["year"])
+    dest_path = _build_movie_remote_path(cfg, str(selected_media["title"] or ""), selected_media["year"])
     if dest_path.exists():
         append_job_log(conn, job_id, "INFO", f"Remote remap skipped; output already at {dest_path}", None, None)
         conn.commit()
@@ -340,7 +341,7 @@ def remap_job_remote_output(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]
             "destination_path": str(dest_path),
         }
 
-    source_candidates = _find_remote_movie_candidates(conn, cfg.nas_root, job_id, dest_path)
+    source_candidates = _find_remote_movie_candidates(conn, cfg, job_id, dest_path)
     if not source_candidates:
         raise JobDeleteError("No remote movie output found at candidate paths for this job.")
     if len(source_candidates) > 1:
@@ -398,7 +399,7 @@ def cancel_job(conn, job_id: str) -> dict[str, Any]:
     return {"job_id": job_id, "stopped_pids": stopped_pids}
 
 
-def _find_remote_movie_candidates(conn, nas_root: str, job_id: str, dest_path: Path) -> list[Path]:
+def _find_remote_movie_candidates(conn, cfg: AppConfig, job_id: str, dest_path: Path) -> list[Path]:
     candidates: list[Path] = []
     seen: set[str] = set()
 
@@ -434,17 +435,15 @@ def _find_remote_movie_candidates(conn, nas_root: str, job_id: str, dest_path: P
         title = str(row["title"] or "").strip()
         if not title:
             continue
-        path = _build_movie_remote_path(nas_root, title, row["year"])
+        path = _build_movie_remote_path(cfg, title, row["year"])
         if path.exists() and path != dest_path and str(path) not in seen:
             seen.add(str(path))
             candidates.append(path)
     return candidates
 
 
-def _build_movie_remote_path(nas_root: str, title: str, year: Any) -> Path:
-    safe_title = _sanitize_name(title)
-    title_year = f"{safe_title} ({year})" if year else safe_title
-    return Path(nas_root) / "Movies" / title_year / f"{title_year}.mkv"
+def _build_movie_remote_path(cfg: AppConfig, title: str, year: Any) -> Path:
+    return library_root(cfg, "movie") / movie_relative_path(cfg, _sanitize_name(title), year)
 
 
 def _sanitize_name(value: str) -> str:

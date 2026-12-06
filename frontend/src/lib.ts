@@ -518,6 +518,74 @@ export function normalizeStartRequest(form: StartJobRequest): StartJobRequest {
   };
 }
 
+/** Mirrors app/autorippr/name_templates.py; the backend is what validates and applies them. */
+export const DEFAULT_MOVIE_TEMPLATE = "{title_year}/{title_year}";
+export const DEFAULT_TV_TEMPLATE = "{show_year}/Season {season:02}/{show_year} - {episode_code} - {episode_title}";
+
+export type NameTemplatePreset = { id: string; label: string; template: string };
+
+/**
+ * Ready-made layouts for the Settings dropdowns. The first of each is the
+ * default; "custom" (not listed) means the person typed their own.
+ */
+export const NAME_TEMPLATE_PRESETS: Record<"movie" | "tv", NameTemplatePreset[]> = {
+  movie: [
+    { id: "folder", label: "Folder per film (default)", template: DEFAULT_MOVIE_TEMPLATE },
+    { id: "flat", label: "Straight into the films folder", template: "{title_year}" },
+    { id: "no-year", label: "Folder per film, no year", template: "{title}/{title}" },
+  ],
+  tv: [
+    { id: "full", label: "Show / Season / full name (default)", template: DEFAULT_TV_TEMPLATE },
+    { id: "short", label: "Show / Season / episode code and title", template: "{show_year}/Season {season:02}/{episode_code} - {episode_title}" },
+    { id: "no-title", label: "Show / Season / show and episode code", template: "{show_year}/Season {season:02}/{show_year} - {episode_code}" },
+    { id: "no-year", label: "Show / Season / full name, no year", template: "{show}/Season {season:02}/{show} - {episode_code} - {episode_title}" },
+  ],
+};
+
+/** Which preset a template is ("custom" if none); blank counts as the default. */
+export function nameTemplatePresetId(template: string, kind: "movie" | "tv"): string {
+  const presets = NAME_TEMPLATE_PRESETS[kind];
+  const wanted = template.trim() || presets[0].template;
+  return presets.find((preset) => preset.template === wanted)?.id ?? "custom";
+}
+
+const TEMPLATE_EXAMPLES: Record<"movie" | "tv", Record<string, string | number>> = {
+  movie: { title: "Example Film", year: 2001, title_year: "Example Film (2001)" },
+  tv: {
+    show: "Example Show",
+    year: 1999,
+    show_year: "Example Show (1999)",
+    season: 3,
+    episode: 5,
+    episode_end: 5,
+    episode_code: "s03e05",
+    episode_title: "Episode Title",
+  },
+};
+
+/**
+ * Fill a naming template in with an example, for the live preview under the
+ * Settings field. Handles {token} and zero-padding such as {season:02}; for
+ * anything else it returns null and the backend's check on save has the say.
+ */
+export function previewNameTemplate(template: string, kind: "movie" | "tv"): string | null {
+  const values = TEMPLATE_EXAMPLES[kind];
+  const source = template.trim() || (kind === "movie" ? DEFAULT_MOVIE_TEMPLATE : DEFAULT_TV_TEMPLATE);
+  let failed = false;
+  const filled = source.replace(/\{([a-z_]+)(?::(0?)(\d+))?\}/g, (_match, name: string, zero: string, width: string) => {
+    if (!(name in values)) {
+      failed = true;
+      return "";
+    }
+    const text = String(values[name]);
+    if (!width) return text;
+    return zero && typeof values[name] === "number" ? text.padStart(Number(width), "0") : text.padEnd(Number(width), " ");
+  });
+  if (failed || /[{}]/.test(filled)) return null;
+  const parts = filled.split(/[\\/]+/).map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean);
+  return parts.length ? `${parts.join("\\")}.mkv` : null;
+}
+
 export function buildConfigDraft(config?: Record<string, unknown> | null) {
   const source = config ?? {};
   return {
@@ -527,6 +595,12 @@ export function buildConfigDraft(config?: Record<string, unknown> | null) {
     ffprobe_path: String(source.ffprobe_path ?? ""),
     staging_root: String(source.staging_root ?? ""),
     nas_root: String(source.nas_root ?? ""),
+    // Older config files have neither key; they mean the layout every earlier
+    // version wrote, so show it rather than an empty box.
+    nas_tv_folder: String(source.nas_tv_folder || "TVShows"),
+    nas_movies_folder: String(source.nas_movies_folder || "Movies"),
+    movie_name_template: String(source.movie_name_template || DEFAULT_MOVIE_TEMPLATE),
+    tv_name_template: String(source.tv_name_template || DEFAULT_TV_TEMPLATE),
     default_order_mode: String(source.default_order_mode ?? "aired"),
     collision_policy: String(source.collision_policy ?? "skip"),
     rip_title_selection: String(source.rip_title_selection ?? "auto"),

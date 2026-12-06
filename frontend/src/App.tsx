@@ -86,6 +86,11 @@ import {
   ripTitleDisplay,
   startBlockedReason,
   tmdbCandidateDisplay,
+  DEFAULT_MOVIE_TEMPLATE,
+  DEFAULT_TV_TEMPLATE,
+  previewNameTemplate,
+  NAME_TEMPLATE_PRESETS,
+  nameTemplatePresetId,
 } from "./lib";
 import type { DriveCardState, EpisodeChoice, GuidedReviewRowDraft, GuidedSplitDraft } from "./lib";
 import type { DiscScope, SeasonEpisodeOption, TvShowDetail, TvShowResult } from "./types";
@@ -254,6 +259,9 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [configState, setConfigState] = useState<RuntimeConfigState | null>(null);
   const [configDraft, setConfigDraft] = useState<Record<string, string>>(buildConfigDraft());
+  // Set when someone picks "Custom" in a naming dropdown, so the text box stays
+  // open even while what is in it still matches a preset.
+  const [customNaming, setCustomNaming] = useState<{ movie: boolean; tv: boolean }>({ movie: false, tv: false });
   const [configLoading, setConfigLoading] = useState(true);
   const [configReady, setConfigReady] = useState(false);
   const [discDrives, setDiscDrives] = useState<DiscDrive[]>([]);
@@ -520,7 +528,7 @@ export default function App() {
   }
 
   async function pickConfigPath(
-    key: "makemkv_path" | "ffmpeg_path" | "ffprobe_path" | "staging_root" | "nas_root",
+    key: "makemkv_path" | "ffmpeg_path" | "ffprobe_path" | "staging_root" | "nas_root" | "nas_tv_folder" | "nas_movies_folder",
     kind: "file" | "directory",
     title: string,
   ) {
@@ -2462,6 +2470,98 @@ export default function App() {
                         <button type="button" onClick={() => void pickConfigPath("nas_root", "directory", "Select NAS/library root")}>
                           Browse
                         </button>
+                      </label>
+                      <label>
+                        <span>TV shows folder</span>
+                        <input
+                          value={configDraft.nas_tv_folder ?? ""}
+                          placeholder="TVShows"
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, nas_tv_folder: e.target.value }))}
+                        />
+                        <button type="button" onClick={() => void pickConfigPath("nas_tv_folder", "directory", "Select TV shows folder")}>
+                          Browse
+                        </button>
+                        <small>A folder name inside the NAS root, or a full path to put TV somewhere else.</small>
+                      </label>
+                      <label>
+                        <span>Films folder</span>
+                        <input
+                          value={configDraft.nas_movies_folder ?? ""}
+                          placeholder="Movies"
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, nas_movies_folder: e.target.value }))}
+                        />
+                        <button type="button" onClick={() => void pickConfigPath("nas_movies_folder", "directory", "Select films folder")}>
+                          Browse
+                        </button>
+                        <small>A folder name inside the NAS root, or a full path to put films somewhere else.</small>
+                      </label>
+                      <label>
+                        <span>TV file naming</span>
+                        <select
+                          value={customNaming.tv ? "custom" : nameTemplatePresetId(configDraft.tv_name_template ?? "", "tv")}
+                          onChange={(e) => {
+                            const preset = NAME_TEMPLATE_PRESETS.tv.find((p) => p.id === e.target.value);
+                            setCustomNaming((value) => ({ ...value, tv: !preset }));
+                            if (preset) setConfigDraft((value) => ({ ...value, tv_name_template: preset.template }));
+                          }}
+                        >
+                          {NAME_TEMPLATE_PRESETS.tv.map((preset) => (
+                            <option key={preset.id} value={preset.id}>
+                              {preset.label}
+                            </option>
+                          ))}
+                          <option value="custom">Custom…</option>
+                        </select>
+                        {(customNaming.tv || nameTemplatePresetId(configDraft.tv_name_template ?? "", "tv") === "custom") && (
+                          <input
+                            value={configDraft.tv_name_template ?? ""}
+                            placeholder={NAME_TEMPLATE_PRESETS.tv[0].template}
+                            onChange={(e) => setConfigDraft((value) => ({ ...value, tv_name_template: e.target.value }))}
+                          />
+                        )}
+                        <small>
+                          {previewNameTemplate(configDraft.tv_name_template ?? "", "tv") ?? "Can't preview this template; saving will check it."}
+                          {(customNaming.tv || nameTemplatePresetId(configDraft.tv_name_template ?? "", "tv") === "custom") && (
+                            <>
+                              <br />
+                              Tokens: {"{show} {year} {show_year} {season} {episode} {episode_end} {episode_code} {episode_title}"}. Use / for folders and {"{season:02}"} to pad.
+                            </>
+                          )}
+                        </small>
+                      </label>
+                      <label>
+                        <span>Film file naming</span>
+                        <select
+                          value={customNaming.movie ? "custom" : nameTemplatePresetId(configDraft.movie_name_template ?? "", "movie")}
+                          onChange={(e) => {
+                            const preset = NAME_TEMPLATE_PRESETS.movie.find((p) => p.id === e.target.value);
+                            setCustomNaming((value) => ({ ...value, movie: !preset }));
+                            if (preset) setConfigDraft((value) => ({ ...value, movie_name_template: preset.template }));
+                          }}
+                        >
+                          {NAME_TEMPLATE_PRESETS.movie.map((preset) => (
+                            <option key={preset.id} value={preset.id}>
+                              {preset.label}
+                            </option>
+                          ))}
+                          <option value="custom">Custom…</option>
+                        </select>
+                        {(customNaming.movie || nameTemplatePresetId(configDraft.movie_name_template ?? "", "movie") === "custom") && (
+                          <input
+                            value={configDraft.movie_name_template ?? ""}
+                            placeholder={NAME_TEMPLATE_PRESETS.movie[0].template}
+                            onChange={(e) => setConfigDraft((value) => ({ ...value, movie_name_template: e.target.value }))}
+                          />
+                        )}
+                        <small>
+                          {previewNameTemplate(configDraft.movie_name_template ?? "", "movie") ?? "Can't preview this template; saving will check it."}
+                          {(customNaming.movie || nameTemplatePresetId(configDraft.movie_name_template ?? "", "movie") === "custom") && (
+                            <>
+                              <br />
+                              Tokens: {"{title} {year} {title_year}"}. Use / for folders.
+                            </>
+                          )}
+                        </small>
                       </label>
                     </div>
                   </section>

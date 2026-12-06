@@ -24,6 +24,7 @@ if str(APP_ROOT) not in sys.path:
 
 from autorippr import mapper  # noqa: E402
 from autorippr.mapper import EpisodeTarget, _season_for_row  # noqa: E402
+from autorippr.name_templates import DEFAULT_MOVIE_TEMPLATE, DEFAULT_TV_TEMPLATE  # noqa: E402
 
 # Mickey Mouse Clubhouse's real shape: 47 specials, then 26/39/32/26.
 CLUBHOUSE_SEASONS = {
@@ -244,7 +245,7 @@ class CrossSeasonNamingTests(unittest.TestCase):
         conn.commit()
 
         out_root = root / "out"
-        cfg = SimpleNamespace(collision_policy="skip")
+        cfg = SimpleNamespace(collision_policy="skip", tv_name_template=DEFAULT_TV_TEMPLATE, movie_name_template=DEFAULT_MOVIE_TEMPLATE)
         items = _finalize_tv(conn, cfg, job_id, out_root, "Mickey Mouse Clubhouse (2006)", 1)
         written = sorted(str(Path(i["local_path"]).relative_to(out_root)) for i in items)
         return written
@@ -332,7 +333,7 @@ class InvertedRangeTests(unittest.TestCase):
                 (job_id, rip_id, season, start, end, "[]", _json.dumps([name]), 0.9, "test"),
             )
         conn.commit()
-        cfg = SimpleNamespace(collision_policy="skip")
+        cfg = SimpleNamespace(collision_policy="skip", tv_name_template=DEFAULT_TV_TEMPLATE, movie_name_template=DEFAULT_MOVIE_TEMPLATE)
         return _finalize_tv(conn, cfg, job_id, root / "out", "Mickey Mouse Clubhouse (2006)", 1)
 
     def test_the_finalizer_names_the_bad_row_instead_of_crashing(self) -> None:
