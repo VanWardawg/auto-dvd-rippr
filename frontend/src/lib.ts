@@ -527,6 +527,10 @@ export function buildConfigDraft(config?: Record<string, unknown> | null) {
     ffprobe_path: String(source.ffprobe_path ?? ""),
     staging_root: String(source.staging_root ?? ""),
     nas_root: String(source.nas_root ?? ""),
+    // Older config files have neither key; they mean the layout every earlier
+    // version wrote, so show it rather than an empty box.
+    nas_tv_folder: String(source.nas_tv_folder || "TVShows"),
+    nas_movies_folder: String(source.nas_movies_folder || "Movies"),
     default_order_mode: String(source.default_order_mode ?? "aired"),
     collision_policy: String(source.collision_policy ?? "skip"),
     rip_title_selection: String(source.rip_title_selection ?? "auto"),

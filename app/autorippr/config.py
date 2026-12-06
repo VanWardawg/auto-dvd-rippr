@@ -1,7 +1,7 @@
 import json
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
@@ -147,6 +147,12 @@ class AppConfig:
     # finishes. Empty means no notifications. The URL is a secret: see
     # notify.py.
     notify_webhook_url: str = ""
+    # Where TV shows and films go. A folder name is taken under nas_root; a
+    # full path (a drive letter or a \server\share) is used as it is, so the
+    # two libraries can live on different shares. The defaults are the layout
+    # every earlier version used.
+    nas_tv_folder: str = "TVShows"
+    nas_movies_folder: str = "Movies"
 
 
 def load_config(config_path: str) -> AppConfig:
@@ -239,5 +245,33 @@ def load_config(config_path: str) -> AppConfig:
         rip_drive_retries=_as_int(merged.get("rip_drive_retries", 8), 8),
         rip_drive_retry_minutes=_as_int(merged.get("rip_drive_retry_minutes", 2), 2, minimum=1),
         notify_webhook_url=str(merged.get("notify_webhook_url") or "").strip(),
+        nas_tv_folder=_library_folder(merged.get("nas_tv_folder"), "TVShows", "nas_tv_folder"),
+        nas_movies_folder=_library_folder(merged.get("nas_movies_folder"), "Movies", "nas_movies_folder"),
     )
+
+
+def _library_folder(value: Any, default: str, key: str) -> str:
+    """A blank setting means the default; a relative one may not climb out of nas_root."""
+    text = str(value or "").strip()
+    if not _is_absolute_folder(text):
+        text = text.strip("/\\")
+    if not text:
+        return default
+    if not _is_absolute_folder(text) and ".." in Path(text).parts:
+        raise ConfigError(f"Invalid {key}: use a folder name or a full path, not '..'.")
+    return text
+
+
+def _is_absolute_folder(value: Any) -> bool:
+    text = str(value or "").strip()
+    # PureWindowsPath so "Z:\Films" and UNC paths count as full paths on any OS.
+    return bool(text) and (Path(text).is_absolute() or PureWindowsPath(text).is_absolute())
+
+
+def library_root(cfg: AppConfig, media_type: str) -> Path:
+    """The folder a finished file goes under: TV and films are configured separately."""
+    folder = cfg.nas_movies_folder if media_type == "movie" else cfg.nas_tv_folder
+    if _is_absolute_folder(folder):
+        return Path(folder)
+    return Path(cfg.nas_root) / folder
 

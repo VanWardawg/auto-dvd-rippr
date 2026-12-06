@@ -520,7 +520,7 @@ export default function App() {
   }
 
   async function pickConfigPath(
-    key: "makemkv_path" | "ffmpeg_path" | "ffprobe_path" | "staging_root" | "nas_root",
+    key: "makemkv_path" | "ffmpeg_path" | "ffprobe_path" | "staging_root" | "nas_root" | "nas_tv_folder" | "nas_movies_folder",
     kind: "file" | "directory",
     title: string,
   ) {
@@ -2462,6 +2462,30 @@ export default function App() {
                         <button type="button" onClick={() => void pickConfigPath("nas_root", "directory", "Select NAS/library root")}>
                           Browse
                         </button>
+                      </label>
+                      <label>
+                        <span>TV shows folder</span>
+                        <input
+                          value={configDraft.nas_tv_folder ?? ""}
+                          placeholder="TVShows"
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, nas_tv_folder: e.target.value }))}
+                        />
+                        <button type="button" onClick={() => void pickConfigPath("nas_tv_folder", "directory", "Select TV shows folder")}>
+                          Browse
+                        </button>
+                        <small>A folder name inside the NAS root, or a full path to put TV somewhere else.</small>
+                      </label>
+                      <label>
+                        <span>Films folder</span>
+                        <input
+                          value={configDraft.nas_movies_folder ?? ""}
+                          placeholder="Movies"
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, nas_movies_folder: e.target.value }))}
+                        />
+                        <button type="button" onClick={() => void pickConfigPath("nas_movies_folder", "directory", "Select films folder")}>
+                          Browse
+                        </button>
+                        <small>A folder name inside the NAS root, or a full path to put films somewhere else.</small>
                       </label>
                     </div>
                   </section>

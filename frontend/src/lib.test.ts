@@ -250,6 +250,13 @@ describe("config draft coercion", () => {
     expect(coerceConfigDraft(draft).eject_after_rip).toBe(true);
   });
 
+  it("shows the library folders an older config implies, and keeps custom ones", () => {
+    expect(buildConfigDraft({}).nas_tv_folder).toBe("TVShows");
+    expect(buildConfigDraft({}).nas_movies_folder).toBe("Movies");
+    const draft = buildConfigDraft({ nas_tv_folder: "TV", nas_movies_folder: "Y:\Films" });
+    expect(coerceConfigDraft(draft)).toMatchObject({ nas_tv_folder: "TV", nas_movies_folder: "Y:\Films" });
+  });
+
   it("an absent config yields a usable empty draft rather than crashing", () => {
     expect(() => buildConfigDraft(null)).not.toThrow();
     // Absent from an older config file, it must come back as an empty field.

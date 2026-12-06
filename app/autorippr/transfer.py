@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import AppConfig
+from .config import AppConfig, library_root
 from .progress import clear_progress, upsert_progress
 from .state import append_job_log
 
@@ -82,8 +82,7 @@ def transfer_job_outputs(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
             errors.append({"output_id": out_id, "error": "local_missing"})
             continue
 
-        relative_dest = _build_relative_destination(local_path, finalize_root, str(job["media_type"] or "movie"))
-        nas_final = Path(cfg.nas_root) / relative_dest
+        nas_final = _build_destination(cfg, local_path, finalize_root, str(job["media_type"] or "movie"))
         temp_dest = nas_final.with_suffix(nas_final.suffix + ".part")
         try:
             nas_final.parent.mkdir(parents=True, exist_ok=True)
@@ -317,14 +316,12 @@ def _emit_transfer_verify_heartbeat(conn, job_id: str, copied_bytes: int, total_
     conn.commit()
 
 
-def _build_relative_destination(local_path: Path, finalize_root: Path, media_type: str) -> Path:
+def _build_destination(cfg: AppConfig, local_path: Path, finalize_root: Path, media_type: str) -> Path:
     try:
         relative = local_path.relative_to(finalize_root)
     except ValueError as exc:
         raise TransferError(f"Output path is outside finalized root: {local_path}") from exc
-    if media_type == "movie":
-        return Path("Movies") / relative
-    return Path("TVShows") / relative
+    return library_root(cfg, media_type) / relative
 
 
 def _sanitize_name(value: str) -> str:

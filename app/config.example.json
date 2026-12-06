@@ -5,6 +5,8 @@
   "ffprobe_path": "C:\\tools\\ffmpeg\\bin\\ffprobe.exe",
   "staging_root": "C:\\autorippr\\staging",
   "nas_root": "\\\\NAS\\Media",
+  "nas_tv_folder": "TVShows",
+  "nas_movies_folder": "Movies",
   "db_path": "C:\\autorippr\\staging\\autorippr.db",
   "log_path": "C:\\autorippr\\staging\\autorippr.log",
   "plex_library_type": "both",
