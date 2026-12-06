@@ -95,6 +95,10 @@ def _ten_bit_pix_fmt(encoder: str) -> str | None:
     return "p010le"  # hardware encoders take 10-bit input as P010
 
 
+# Containers written with ffmpeg's mp4 muxer: .m4v is MP4 under another name.
+MP4_CONTAINERS = {"mp4", "m4v"}
+
+
 def build_ffmpeg_command(cfg: AppConfig, source: Path, temp_target: Path) -> list[str]:
     container = cfg.transcode_container
     cmd = [
@@ -124,7 +128,7 @@ def build_ffmpeg_command(cfg: AppConfig, source: Path, temp_target: Path) -> lis
     pix_fmt = _ten_bit_pix_fmt(cfg.transcode_video_codec)
     if pix_fmt:
         cmd += ["-pix_fmt", pix_fmt]
-    if container == "mp4" and target_codec_name(cfg.transcode_video_codec) == "hevc":
+    if container in MP4_CONTAINERS and target_codec_name(cfg.transcode_video_codec) == "hevc":
         # Apple players and several Plex clients refuse HEVC tagged hev1.
         cmd += ["-tag:v", "hvc1"]
     if cfg.transcode_extra_args:
@@ -426,7 +430,7 @@ def transcode_job_outputs(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
                 except OSError:
                     log.warning("could not remove pre-transcode file", extra={"path": str(source)})
 
-            note = " Subtitles were dropped: MP4 cannot carry DVD subtitles." if cfg.transcode_container == "mp4" else ""
+            note = " Subtitles were dropped: MP4 cannot carry DVD subtitles." if cfg.transcode_container in MP4_CONTAINERS else ""
             append_job_log(
                 conn, job_id, "INFO",
                 f"Transcoded {final_path.name}: {before_bytes / 1024**3:.2f} GB -> "

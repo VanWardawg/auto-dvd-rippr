@@ -2598,6 +2598,7 @@ export default function App() {
                         >
                           <option value="mkv">MKV (keeps all audio and subtitles)</option>
                           <option value="mp4">MP4 (drops DVD subtitles)</option>
+                          <option value="m4v">M4V (MP4 for Apple apps; drops DVD subtitles)</option>
                         </select>
                       </label>
                       <label>

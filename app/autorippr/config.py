@@ -29,7 +29,7 @@ VALID_LIBRARY_TYPES = {"tv", "movies", "both"}
 VALID_ORDER_MODES = {"aired", "dvd", "absolute"}
 VALID_COLLISION_POLICIES = {"skip", "overwrite"}
 VALID_TITLE_SELECTION_MODES = {"auto", "all"}
-VALID_TRANSCODE_CONTAINERS = {"mkv", "mp4"}
+VALID_TRANSCODE_CONTAINERS = {"mkv", "mp4", "m4v"}
 
 
 class ConfigError(ValueError):
@@ -161,7 +161,8 @@ class AppConfig:
     # Encoder speed preset. Empty leaves it to the encoder's default.
     transcode_preset: str = "medium"
     # mkv keeps every audio and subtitle track. mp4 drops DVD subtitles,
-    # because MP4 cannot carry bitmap subtitles.
+    # because MP4 cannot carry bitmap subtitles. m4v is the same MP4 file
+    # under the extension Apple's apps expect.
     transcode_container: str = "mkv"
     # Deinterlace frames flagged as interlaced (bwdif). Leave off for film
     # content; turn on for interlaced TV discs.
@@ -231,7 +232,7 @@ def load_config(config_path: str) -> AppConfig:
     transcode_container = str(merged.get("transcode_container", "mkv")).strip().lower()
     if transcode_container not in VALID_TRANSCODE_CONTAINERS:
         raise ConfigError(
-            "Invalid transcode_container. Expected one of: mkv, mp4."
+            "Invalid transcode_container. Expected one of: mkv, mp4, m4v."
         )
 
     staging_root = str(merged["staging_root"]).strip()

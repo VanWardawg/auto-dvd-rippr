@@ -87,6 +87,16 @@ class EncoderTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("-f") + 1], "mp4")
 
 
+    def test_m4v_is_written_by_the_mp4_muxer(self) -> None:
+        # ffmpeg has no "m4v" output format; asking for one fails every encode.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp), transcode_container="m4v", transcode_video_codec="libx265")
+            cmd = build_ffmpeg_command(cfg, Path("in.mkv"), Path("out.transcoding.m4v"))
+            self.assertEqual(cmd[cmd.index("-f") + 1], "mp4")
+            self.assertNotIn("0:s?", cmd)
+            self.assertEqual(cmd[cmd.index("-tag:v") + 1], "hvc1")
+
+
 class StateTests(unittest.TestCase):
     def test_transcoding_sits_between_renaming_and_copying(self) -> None:
         self.assertTrue(can_transition("renaming", "transcoding"))
@@ -147,6 +157,26 @@ class TranscodeStageTests(unittest.TestCase):
                 row = conn.execute("SELECT local_path FROM outputs WHERE id = ?", (out_id,)).fetchone()
                 self.assertEqual(Path(row["local_path"]), movie.with_suffix(".mp4"))
                 self.assertTrue(movie.with_suffix(".mp4").exists())
+                self.assertFalse(movie.exists())
+            finally:
+                conn.close()
+
+    def test_m4v_names_the_output_m4v(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root, transcode_container="m4v")
+            conn = open_db(cfg.db_path)
+            try:
+                job_id = job_in_transcoding(conn)
+                movie = root / "jobs" / job_id / "finalized" / "M (2001).mkv"
+                out_id = add_output(conn, job_id, movie)
+                with patch.object(transcode, "_probe", return_value=("mpeg2video", 5400.0)), patch.object(
+                    transcode, "_run_ffmpeg", side_effect=fake_encode
+                ):
+                    transcode_job_outputs(conn, cfg, job_id)
+                row = conn.execute("SELECT local_path FROM outputs WHERE id = ?", (out_id,)).fetchone()
+                self.assertEqual(Path(row["local_path"]), movie.with_suffix(".m4v"))
+                self.assertTrue(movie.with_suffix(".m4v").exists())
                 self.assertFalse(movie.exists())
             finally:
                 conn.close()
