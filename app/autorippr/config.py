@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from .name_templates import DEFAULT_MOVIE_TEMPLATE, DEFAULT_TV_TEMPLATE, TemplateError, validate_template
+
 
 REQUIRED_KEYS = (
     "tmdb_api_key",
@@ -153,6 +155,10 @@ class AppConfig:
     # every earlier version used.
     nas_tv_folder: str = "TVShows"
     nas_movies_folder: str = "Movies"
+    # How files are laid out under those folders: see name_templates.py.
+    # The defaults are the Plex layout every earlier version wrote.
+    movie_name_template: str = DEFAULT_MOVIE_TEMPLATE
+    tv_name_template: str = DEFAULT_TV_TEMPLATE
 
 
 def load_config(config_path: str) -> AppConfig:
@@ -211,6 +217,12 @@ def load_config(config_path: str) -> AppConfig:
             "Invalid rip_title_selection. Expected one of: auto, all."
         )
 
+    try:
+        movie_name_template = validate_template(merged.get("movie_name_template"), "movie")
+        tv_name_template = validate_template(merged.get("tv_name_template"), "tv")
+    except TemplateError as exc:
+        raise ConfigError(str(exc)) from exc
+
     staging_root = str(merged["staging_root"]).strip()
     db_path = str(merged.get("db_path") or Path(staging_root) / "autorippr.db")
     log_path = str(merged.get("log_path") or Path(staging_root) / "autorippr.log")
@@ -247,6 +259,8 @@ def load_config(config_path: str) -> AppConfig:
         notify_webhook_url=str(merged.get("notify_webhook_url") or "").strip(),
         nas_tv_folder=_library_folder(merged.get("nas_tv_folder"), "TVShows", "nas_tv_folder"),
         nas_movies_folder=_library_folder(merged.get("nas_movies_folder"), "Movies", "nas_movies_folder"),
+        movie_name_template=movie_name_template,
+        tv_name_template=tv_name_template,
     )
 
 

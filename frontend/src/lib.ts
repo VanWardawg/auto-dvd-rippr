@@ -518,6 +518,47 @@ export function normalizeStartRequest(form: StartJobRequest): StartJobRequest {
   };
 }
 
+/** Mirrors app/autorippr/name_templates.py; the backend is what validates and applies them. */
+export const DEFAULT_MOVIE_TEMPLATE = "{title_year}/{title_year}";
+export const DEFAULT_TV_TEMPLATE = "{show_year}/Season {season:02}/{show_year} - {episode_code} - {episode_title}";
+
+const TEMPLATE_EXAMPLES: Record<"movie" | "tv", Record<string, string | number>> = {
+  movie: { title: "Home Alone", year: 1990, title_year: "Home Alone (1990)" },
+  tv: {
+    show: "The Good Life",
+    year: 1975,
+    show_year: "The Good Life (1975)",
+    season: 3,
+    episode: 5,
+    episode_end: 5,
+    episode_code: "s03e05",
+    episode_title: "The Wind-Break War",
+  },
+};
+
+/**
+ * Fill a naming template in with an example, for the live preview under the
+ * Settings field. Handles {token} and zero-padding such as {season:02}; for
+ * anything else it returns null and the backend's check on save has the say.
+ */
+export function previewNameTemplate(template: string, kind: "movie" | "tv"): string | null {
+  const values = TEMPLATE_EXAMPLES[kind];
+  const source = template.trim() || (kind === "movie" ? DEFAULT_MOVIE_TEMPLATE : DEFAULT_TV_TEMPLATE);
+  let failed = false;
+  const filled = source.replace(/\{([a-z_]+)(?::(0?)(\d+))?\}/g, (_match, name: string, zero: string, width: string) => {
+    if (!(name in values)) {
+      failed = true;
+      return "";
+    }
+    const text = String(values[name]);
+    if (!width) return text;
+    return zero && typeof values[name] === "number" ? text.padStart(Number(width), "0") : text.padEnd(Number(width), " ");
+  });
+  if (failed || /[{}]/.test(filled)) return null;
+  const parts = filled.split(/[\\/]+/).map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean);
+  return parts.length ? `${parts.join("\\")}.mkv` : null;
+}
+
 export function buildConfigDraft(config?: Record<string, unknown> | null) {
   const source = config ?? {};
   return {
@@ -531,6 +572,8 @@ export function buildConfigDraft(config?: Record<string, unknown> | null) {
     // version wrote, so show it rather than an empty box.
     nas_tv_folder: String(source.nas_tv_folder || "TVShows"),
     nas_movies_folder: String(source.nas_movies_folder || "Movies"),
+    movie_name_template: String(source.movie_name_template || DEFAULT_MOVIE_TEMPLATE),
+    tv_name_template: String(source.tv_name_template || DEFAULT_TV_TEMPLATE),
     default_order_mode: String(source.default_order_mode ?? "aired"),
     collision_policy: String(source.collision_policy ?? "skip"),
     rip_title_selection: String(source.rip_title_selection ?? "auto"),

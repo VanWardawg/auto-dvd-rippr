@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppConfig
+from .name_templates import render_template
 from .state import append_job_log
 
 
@@ -95,9 +96,7 @@ def finalize_job_outputs(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
         source = _pick_movie_source(conn, job_id)
         if not source:
             raise NamingError("No source file found for movie finalization.")
-        target_dir = finalize_root / title_year
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target_path = target_dir / f"{title_year}.mkv"
+        target_path = finalize_root / movie_relative_path(cfg, base_title, year)
         written, status, reason = _place_file(source, target_path, cfg.collision_policy)
         out_row = _insert_output(conn, job_id, written, status=status, last_error=reason)
         manifest_items = [{
@@ -108,7 +107,9 @@ def finalize_job_outputs(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
             "reason": reason,
         }]
     else:
-        manifest_items = _finalize_tv(conn, cfg, job_id, finalize_root, title_year, sel["season_number"])
+        manifest_items = _finalize_tv(
+            conn, cfg, job_id, finalize_root, title_year, sel["season_number"], show=base_title, year=year
+        )
 
     manifest = {
         "job_id": job_id,
@@ -122,6 +123,29 @@ def finalize_job_outputs(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
     append_job_log(conn, job_id, "INFO", f"Finalization complete. Items={len(manifest_items)}", None, None)
     conn.commit()
     return manifest
+
+
+def movie_relative_path(cfg: AppConfig, title: str, year: Any) -> Path:
+    """Where a film goes under the films folder, per movie_name_template. Title must be sanitized."""
+    values = {"title": title, "year": year, "title_year": f"{title} ({year})" if year else title}
+    return _with_mkv(render_template(cfg.movie_name_template, values))
+
+
+def _tv_relative_path(
+    cfg: AppConfig, title_year: str, show: str, year: Any, season_no: int, eps: list[int], episode_title: str
+) -> Path:
+    code = f"s{season_no:02d}e{eps[0]:02d}" + (f"-e{eps[-1]:02d}" if len(eps) > 1 else "")
+    values = {
+        "show": show, "year": year, "show_year": title_year, "season": season_no,
+        "episode": eps[0], "episode_end": eps[-1], "episode_code": code, "episode_title": episode_title,
+    }
+    return _with_mkv(render_template(cfg.tv_name_template, values))
+
+
+def _with_mkv(relative: Path) -> Path:
+    # Appended, not with_suffix: a title such as "Say Little Hen ..." ends in
+    # dots that with_suffix would take for an extension.
+    return relative.with_name(relative.name + ".mkv")
 
 
 def _finalize_multi_movie(conn, cfg: AppConfig, job_id: str, finalize_root: Path) -> list[dict[str, Any]]:
@@ -145,10 +169,7 @@ def _finalize_multi_movie(conn, cfg: AppConfig, job_id: str, finalize_root: Path
             raise NamingError(f"No source file found for movie slot {int(slot['slot_index'])}.")
         base_title = _sanitize_name(str(slot["title"]))
         year = slot["year"]
-        title_year = f"{base_title} ({year})" if year else base_title
-        target_dir = finalize_root / title_year
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target_path = target_dir / f"{title_year}.mkv"
+        target_path = finalize_root / movie_relative_path(cfg, base_title, year)
         written, status, reason = _place_file(source, target_path, cfg.collision_policy)
         out_row = _insert_output(conn, job_id, written, status=status, last_error=reason)
         items.append(
@@ -165,7 +186,10 @@ def _finalize_multi_movie(conn, cfg: AppConfig, job_id: str, finalize_root: Path
     return items
 
 
-def _finalize_tv(conn, cfg: AppConfig, job_id: str, finalize_root: Path, title_year: str, season_number) -> list[dict[str, Any]]:
+def _finalize_tv(
+    conn, cfg: AppConfig, job_id: str, finalize_root: Path, title_year: str, season_number,
+    *, show: str = "", year: Any = None,
+) -> list[dict[str, Any]]:
     default_season = int(season_number or 1)
 
     mappings = conn.execute(
@@ -193,8 +217,6 @@ def _finalize_tv(conn, cfg: AppConfig, job_id: str, finalize_root: Path, title_y
         season_no = (
             int(m["season_number"]) if m["season_number"] is not None else default_season
         )
-        season_dir = finalize_root / title_year / f"Season {season_no:02d}"
-        season_dir.mkdir(parents=True, exist_ok=True)
         eps = list(range(int(m["episode_start"]), int(m["episode_end"]) + 1))
         if not eps:
             # An inverted range resolves to no episodes at all. Naming a file
@@ -227,9 +249,9 @@ def _finalize_tv(conn, cfg: AppConfig, job_id: str, finalize_root: Path, title_y
                     continue
                 ep_num = eps[idx] if idx < len(eps) else eps[-1]
                 ep_title = ep_titles[idx] if idx < len(ep_titles) else ep_titles[-1]
-                episode_token = f"s{season_no:02d}e{ep_num:02d}"
-                filename = f"{title_year} - {episode_token} - {_sanitize_name(ep_title)}.mkv"
-                target_path = season_dir / filename
+                target_path = finalize_root / _tv_relative_path(
+                    cfg, title_year, show, year, season_no, [ep_num], _sanitize_name(ep_title)
+                )
                 written, status, reason = _place_file(source, target_path, cfg.collision_policy)
                 out_row = _insert_output(conn, job_id, written, status=status, last_error=reason)
                 items.append(
@@ -246,12 +268,10 @@ def _finalize_tv(conn, cfg: AppConfig, job_id: str, finalize_root: Path, title_y
             source = _pick_source_for_mapping(conn, int(m["id"]), str(m["source_file"] or ""))
             if not source:
                 continue
-            episode_token = f"s{season_no:02d}e{eps[0]:02d}"
-            if len(eps) > 1:
-                episode_token = f"s{season_no:02d}e{eps[0]:02d}-e{eps[-1]:02d}"
             title_suffix = " & ".join(_sanitize_name(t) for t in ep_titles if t) or f"Episode {eps[0]}"
-            filename = f"{title_year} - {episode_token} - {title_suffix}.mkv"
-            target_path = season_dir / filename
+            target_path = finalize_root / _tv_relative_path(
+                cfg, title_year, show, year, season_no, eps, title_suffix
+            )
             written, status, reason = _place_file(source, target_path, cfg.collision_policy)
             out_row = _insert_output(conn, job_id, written, status=status, last_error=reason)
             items.append(

@@ -7,6 +7,8 @@
   "nas_root": "\\\\NAS\\Media",
   "nas_tv_folder": "TVShows",
   "nas_movies_folder": "Movies",
+  "movie_name_template": "{title_year}/{title_year}",
+  "tv_name_template": "{show_year}/Season {season:02}/{show_year} - {episode_code} - {episode_title}",
   "db_path": "C:\\autorippr\\staging\\autorippr.db",
   "log_path": "C:\\autorippr\\staging\\autorippr.log",
   "plex_library_type": "both",

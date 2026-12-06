@@ -86,6 +86,9 @@ import {
   ripTitleDisplay,
   startBlockedReason,
   tmdbCandidateDisplay,
+  DEFAULT_MOVIE_TEMPLATE,
+  DEFAULT_TV_TEMPLATE,
+  previewNameTemplate,
 } from "./lib";
 import type { DriveCardState, EpisodeChoice, GuidedReviewRowDraft, GuidedSplitDraft } from "./lib";
 import type { DiscScope, SeasonEpisodeOption, TvShowDetail, TvShowResult } from "./types";
@@ -2486,6 +2489,32 @@ export default function App() {
                           Browse
                         </button>
                         <small>A folder name inside the NAS root, or a full path to put films somewhere else.</small>
+                      </label>
+                      <label>
+                        <span>TV file naming</span>
+                        <input
+                          value={configDraft.tv_name_template ?? ""}
+                          placeholder={DEFAULT_TV_TEMPLATE}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, tv_name_template: e.target.value }))}
+                        />
+                        <small>
+                          {previewNameTemplate(configDraft.tv_name_template ?? "", "tv") ?? "Can't preview this template; saving will check it."}
+                          <br />
+                          Tokens: {"{show} {year} {show_year} {season} {episode} {episode_end} {episode_code} {episode_title}"}. Use / for folders and {"{season:02}"} to pad.
+                        </small>
+                      </label>
+                      <label>
+                        <span>Film file naming</span>
+                        <input
+                          value={configDraft.movie_name_template ?? ""}
+                          placeholder={DEFAULT_MOVIE_TEMPLATE}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, movie_name_template: e.target.value }))}
+                        />
+                        <small>
+                          {previewNameTemplate(configDraft.movie_name_template ?? "", "movie") ?? "Can't preview this template; saving will check it."}
+                          <br />
+                          Tokens: {"{title} {year} {title_year}"}. {"{title_year}"} alone puts films straight into the films folder.
+                        </small>
                       </label>
                     </div>
                   </section>

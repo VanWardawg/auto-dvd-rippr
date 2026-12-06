@@ -46,6 +46,8 @@ import {
   suggestEpisodeRange,
   seasonFromLabel,
   discNumberFromLabel,
+  DEFAULT_MOVIE_TEMPLATE,
+  previewNameTemplate,
 } from "./lib";
 import type { EpisodeMapping, JobLog, MovieSlotSource, SelectedMovieSlot, StartJobRequest } from "./types";
 
@@ -253,8 +255,13 @@ describe("config draft coercion", () => {
   it("shows the library folders an older config implies, and keeps custom ones", () => {
     expect(buildConfigDraft({}).nas_tv_folder).toBe("TVShows");
     expect(buildConfigDraft({}).nas_movies_folder).toBe("Movies");
-    const draft = buildConfigDraft({ nas_tv_folder: "TV", nas_movies_folder: "Y:\Films" });
-    expect(coerceConfigDraft(draft)).toMatchObject({ nas_tv_folder: "TV", nas_movies_folder: "Y:\Films" });
+    const draft = buildConfigDraft({ nas_tv_folder: "TV", nas_movies_folder: "Y:\\Films" });
+    expect(coerceConfigDraft(draft)).toMatchObject({ nas_tv_folder: "TV", nas_movies_folder: "Y:\\Films" });
+  });
+
+  it("fills older configs in with the default naming templates", () => {
+    expect(buildConfigDraft({}).movie_name_template).toBe(DEFAULT_MOVIE_TEMPLATE);
+    expect(buildConfigDraft({ tv_name_template: "{show}/{episode}" }).tv_name_template).toBe("{show}/{episode}");
   });
 
   it("an absent config yields a usable empty draft rather than crashing", () => {
@@ -834,3 +841,24 @@ describe("multi-version discs", () => {
   });
 });
 
+
+describe("previewNameTemplate", () => {
+  it("previews the default layouts the backend writes", () => {
+    expect(previewNameTemplate("", "movie")).toBe("Home Alone (1990)\\Home Alone (1990).mkv");
+    expect(previewNameTemplate("", "tv")).toBe(
+      "The Good Life (1975)\\Season 03\\The Good Life (1975) - s03e05 - The Wind-Break War.mkv",
+    );
+  });
+
+  it("previews a custom layout, with padding", () => {
+    expect(previewNameTemplate("{title_year}", "movie")).toBe("Home Alone (1990).mkv");
+    expect(previewNameTemplate("{show}/S{season}/{show}_{season:02}_{episode:02}", "tv")).toBe(
+      "The Good Life\\S3\\The Good Life_03_05.mkv",
+    );
+  });
+
+  it("declines to guess at a template it cannot fill in", () => {
+    expect(previewNameTemplate("{show}/{episode_name}", "tv")).toBeNull();
+    expect(previewNameTemplate("{title", "movie")).toBeNull();
+  });
+});
