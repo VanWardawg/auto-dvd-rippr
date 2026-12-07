@@ -20,6 +20,8 @@ import {
   buildConfigDraft,
   buildEpisodeChoices,
   buildGuidedReviewRows,
+  describeActionError,
+  reconcileGuidedReviewRows,
   clearPickedEpisode,
   startBlockedReason,
   filterEpisodeChoices,
@@ -602,6 +604,78 @@ describe("guided review rows carry a season", () => {
     const rows = buildGuidedReviewRows(ripTitles, [] as never[]);
     expect(rows).toHaveLength(2);
     expect(rows[0].status).toBe("ignore");
+  });
+});
+
+describe("action errors", () => {
+  it("names the action and drops the Error prefix", () => {
+    expect(describeActionError("Save guided review", new Error("Mapping not found."))).toBe(
+      "Save guided review failed: Mapping not found.",
+    );
+  });
+
+  it("handles the bare strings Tauri rejects with", () => {
+    expect(describeActionError("Resume", "Pipeline error: boom\n")).toBe("Resume failed: Pipeline error: boom");
+  });
+
+  it("never shows an empty message", () => {
+    expect(describeActionError("Resume", "")).toBe("Resume failed: Unknown error.");
+  });
+});
+
+describe("saving a guided review opened before mapping finished", () => {
+  // Parenthood S1 D1: the review was opened while OCR mapping was still
+  // running, so its rows held no mapping ids. Save skipped every row, saved
+  // nothing, and resumed the pipeline into another five-minute mapping run.
+  const ripTitles = [
+    { id: 76, source_file: "B1_t00.mkv", duration_seconds: 2877, chapter_count: 6 },
+    { id: 77, source_file: "B1_t01.mkv", duration_seconds: 2486, chapter_count: 6 },
+  ] as never[];
+  const mapped = [
+    { id: 70, rip_title_id: 76, season_number: 1, episode_start: 1, episode_end: 1 },
+    { id: 71, rip_title_id: 77, season_number: 1, episode_start: 2, episode_end: 2 },
+  ] as never[];
+  const waiting = { status: "mapping" as const, awaiting_review: true };
+
+  it("refuses to save while mapping is still running", () => {
+    const rows = buildGuidedReviewRows(ripTitles, [] as never[]);
+    const result = reconcileGuidedReviewRows(rows, [] as never[], { status: "mapping", awaiting_review: false });
+    expect(result.problem).toMatch(/still running/);
+  });
+
+  it("refuses to save when there is nothing to save", () => {
+    const rows = buildGuidedReviewRows(ripTitles, [] as never[]);
+    expect(reconcileGuidedReviewRows(rows, [] as never[], waiting).problem).toMatch(/no episode mappings/);
+  });
+
+  it("picks up mapping ids that appeared after the review opened", () => {
+    const rows = buildGuidedReviewRows(ripTitles, [] as never[]).map((row, index) => ({
+      ...row,
+      status: "map" as const,
+      episodeStart: String(index + 1),
+      episodeEnd: String(index + 1),
+    }));
+    const result = reconcileGuidedReviewRows(rows, mapped, waiting);
+    expect(result.problem).toBeNull();
+    expect(result.rows.map((r) => r.mappingId)).toEqual(["70", "71"]);
+  });
+
+  it("follows a re-run that replaced the mapping ids, keeping the person's choices", () => {
+    const stale = buildGuidedReviewRows(ripTitles, [
+      { id: 66, rip_title_id: 76, season_number: 1, episode_start: 6, episode_end: 6 },
+      { id: 67, rip_title_id: 77, season_number: 1, episode_start: 2, episode_end: 2 },
+    ] as never[]);
+    stale[0] = { ...stale[0], episodeStart: "1", episodeEnd: "1" };
+    const result = reconcileGuidedReviewRows(stale, mapped, waiting);
+    expect(result.rows.map((r) => r.mappingId)).toEqual(["70", "71"]);
+    expect(result.rows[0].episodeStart).toBe("1");
+  });
+
+  it("will not silently drop a file assigned by hand that has no mapping", () => {
+    const rows = buildGuidedReviewRows(ripTitles, [] as never[]);
+    rows[1] = { ...rows[1], status: "map", episodeStart: "2", episodeEnd: "2" };
+    const result = reconcileGuidedReviewRows(rows, [mapped[0]] as never[], waiting);
+    expect(result.problem).toMatch(/B1_t01\.mkv/);
   });
 });
 

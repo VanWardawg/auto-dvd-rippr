@@ -11,6 +11,7 @@ import type {
   JobLog,
   JobSnapshot,
   JobStatus,
+  JobSummary,
   MovieSlotSource,
   RipTitle,
   SeasonEpisodeOption,
@@ -263,6 +264,62 @@ export function buildGuidedReviewRows(ripTitles: RipTitle[], mappings: EpisodeMa
       reason: mapping?.reason ?? "",
     };
   });
+}
+
+/**
+ * What to show when a button's action fails.
+ *
+ * Tauri rejects with the backend's stderr as a bare string, a thrown Error
+ * stringifies as "Error: ...", and either can carry a trailing newline. Naming
+ * the action matters too: the guided review runs several commands, and a bare
+ * message did not say which step had failed.
+ */
+export function describeActionError(action: string, err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const message = raw.replace(/^Error:\s*/, "").trim() || "Unknown error.";
+  return `${action} failed: ${message}`;
+}
+
+/**
+ * Point the review's rows at the job's current mappings before saving.
+ *
+ * The rows are built once, when the review opens, but mapping can still be
+ * running then -- OCR took five minutes on a Parenthood disc -- and every
+ * re-run deletes the mapping rows and inserts new ones. A review opened
+ * mid-mapping held no mapping ids, so Save skipped every row, saved nothing,
+ * and resumed the pipeline, which threw the job back into another full
+ * mapping run. Rows are matched to mappings by rip title, which does not
+ * change; the person's episode choices are kept.
+ */
+export function reconcileGuidedReviewRows(
+  rows: GuidedReviewRowDraft[],
+  mappings: EpisodeMapping[],
+  job: Pick<JobSummary, "status" | "awaiting_review">,
+): { rows: GuidedReviewRowDraft[]; problem: string | null } {
+  if (job.status === "mapping" && !job.awaiting_review) {
+    return {
+      rows,
+      problem: "Episode mapping is still running for this disc. Wait for it to finish, then open the review again.",
+    };
+  }
+  if (mappings.length === 0) {
+    return {
+      rows,
+      problem: "This job has no episode mappings to save. Re-run mapping, then open the review again.",
+    };
+  }
+  const reconciled = rows.map((row) => {
+    const current = mappings.find((mapping) => String(mapping.rip_title_id) === row.ripTitleId);
+    return { ...row, mappingId: current ? String(current.id) : "" };
+  });
+  const orphan = reconciled.find((row) => row.status === "map" && !row.mappingId);
+  if (orphan) {
+    return {
+      rows: reconciled,
+      problem: `${fileNameFromPath(orphan.sourceFile)} has no episode mapping, so it can't be assigned here. Set it to ignore, or re-run mapping.`,
+    };
+  }
+  return { rows: reconciled, problem: null };
 }
 
 export function buildGuidedSplitDrafts(plans: SplitPlan[]): GuidedSplitDraft[] {

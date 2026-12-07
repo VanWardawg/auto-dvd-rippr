@@ -54,6 +54,7 @@ import {
   buildEpisodeChoices,
   clearPickedEpisode,
   buildGuidedReviewRows,
+  reconcileGuidedReviewRows,
   filterEpisodeChoices,
   findDuplicateAssignments,
   splitMappingReason,
@@ -64,6 +65,7 @@ import {
   defaultTitleVersion,
   describeTitleVersion,
   formatBytes,
+  describeActionError,
   formatCalendarDate,
   formatCompletionSince,
   formatDurationSince,
@@ -101,6 +103,18 @@ const POLL_MS = 3000;
  */
 function Spinner() {
   return <span className="spinner" aria-hidden="true" />;
+}
+
+/** A failed action's message, kept on screen until the person dismisses it. */
+function ActionErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+  return (
+    <div className="error-banner action-error" role="alert">
+      <span>{message}</span>
+      <button type="button" onClick={onDismiss} aria-label="Dismiss error">
+        Dismiss
+      </button>
+    </div>
+  );
 }
 
 const EPISODE_SEARCH_VISIBLE_LIMIT = 40;
@@ -252,6 +266,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<"overview" | "activity" | "artifacts" | "json" | "settings">("overview");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // A failed button press; unlike `error`, polling never clears it.
+  const [actionError, setActionError] = useState<string | null>(null);
   const [configState, setConfigState] = useState<RuntimeConfigState | null>(null);
   const [configDraft, setConfigDraft] = useState<Record<string, string>>(buildConfigDraft());
   const [configLoading, setConfigLoading] = useState(true);
@@ -841,7 +857,7 @@ export default function App() {
 
   async function runAction(name: string, fn: () => Promise<void>) {
     setBusyAction(name);
-    setError(null);
+    setActionError(null);
     try {
       await fn();
       await refreshJobs();
@@ -849,7 +865,10 @@ export default function App() {
         await refreshSnapshot(selectedJobId);
       }
     } catch (err) {
-      setError(String(err));
+      // Kept apart from `error`: the 3-second poll clears that one on every
+      // successful refresh, which wiped a failed save off the screen before
+      // anyone could read it. This stays until dismissed or the next action.
+      setActionError(describeActionError(name, err));
     } finally {
       setBusyAction(null);
     }
@@ -1354,7 +1373,16 @@ export default function App() {
     const jobId = modalJobId ?? selectedJobId;
     if (!jobId) return;
     await runAction("Save guided review", async () => {
-      for (const row of guidedReviewRows) {
+      // The rows were built when the review opened; mapping may have been
+      // running then, or re-run since, so match them to the mappings as they
+      // are now rather than trusting the ids they were opened with.
+      const current = await getJobSnapshot(jobId);
+      const { rows, problem } = reconcileGuidedReviewRows(guidedReviewRows, current.episode_mappings, current.job);
+      if (problem) {
+        throw new Error(problem);
+      }
+      setGuidedReviewRows(rows);
+      for (const row of rows) {
         if (!row.mappingId) {
           continue;
         }
@@ -1377,12 +1405,12 @@ export default function App() {
       await planSplits(jobId);
       // Confirming the assignments is the answer the job was waiting for, so
       // it must carry on -- from mapping (where a held-for-review job sits)
-      // as well as splitting or renaming. The resume is keyed on the state we
-      // already know rather than a fresh snapshot fetch: gating it behind one
-      // more round-trip meant a single flaked fetch silently skipped the
+      // as well as splitting or renaming. The resume is keyed on the state
+      // read before any write rather than a fetch after them: gating it behind
+      // one more round-trip meant a single flaked fetch silently skipped the
       // resume, and the error surfaced behind the modal while the modal
       // re-presented itself asking to be saved again.
-      const statusBeforeSave = snapshot?.job.status;
+      const statusBeforeSave = current.job.status;
       if (
         statusBeforeSave == null ||
         ["mapping", "splitting", "renaming"].includes(statusBeforeSave)
@@ -2187,6 +2215,9 @@ export default function App() {
           </section>
         ) : null}
 
+        {actionError && !modal ? (
+          <ActionErrorBanner message={actionError} onDismiss={() => setActionError(null)} />
+        ) : null}
         {error ? <div className="error-banner">{error}</div> : null}
         {!showSettingsTab && showMakemkvBanner ? (
           <div className={`review-banner ${makemkvStatus?.level === "error" ? "review-banner-danger" : ""}`}>
@@ -2975,6 +3006,9 @@ export default function App() {
                     ? "Override File"
                     : "Override Split"}
             </h3>
+            {actionError ? (
+              <ActionErrorBanner message={actionError} onDismiss={() => setActionError(null)} />
+            ) : null}
             <div className="form-grid single-column">
               {modal === "tmdb" ? (
                 <>
