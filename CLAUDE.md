@@ -47,6 +47,7 @@ a `#[tauri::command]` in `main.rs` that shells to it → add a wrapper in
 | `pipeline.py` | Stage orchestration; the top-level `run_pipeline_for_job` |
 | `rip.py` | Drive discovery, MakeMKV invocation, ffprobe, eject |
 | `makemkv.py` | Robot-output parsing and title-selection heuristics (pure, unit-tested) |
+| `rescue.py` | Rescue imaging: resumable sector-by-sector copy of a disc to an image, with a map of what read (pure, unit-tested against a fake drive) |
 | `progress.py` | The `job_progress` table: one upserted row per job |
 | `tmdb.py` | TMDB search, candidate scoring, selection |
 | `mapper.py` | Title→episode mapping, DVD menu analysis, OCR (largest file) |
@@ -98,6 +99,29 @@ TV and movie jobs take different paths: **TV identifies before ripping**
 - **`--minlength` must match between the disc scan and the rip.** MakeMKV
   renumbers titles after length filtering, so scanning with one value and
   ripping with another makes selected title IDs point at different titles.
+- **Rescue imaging copies sectors; it never decrypts.** `rescue_mode` (off /
+  auto / always) has `rip.py` image the disc with `rescue.py` and point
+  MakeMKV at the image (`iso:<path>`). A DVD drive refuses raw reads of
+  protected sectors until a player has authenticated, so the copy has MakeMKV
+  open the disc first (`unlock_drive_with_makemkv`) -- a dropout locks the
+  drive again. That refusal (`SectorLocked`) and a drive that lost the disc
+  (`DeviceGone`) must never be recorded as bad sectors. DVDs only today: a
+  sector copy of a Blu-ray read perfectly and MakeMKV would not open it as an
+  image (Dumbo, 2026-12-06). It does open as a folder of the copy's files with
+  the `discatt.dat` from MakeMKV's own backup beside them; that strategy is
+  designed in `docs/PROGRESS.md` and not built. How each kind of disc is rescued is one table,
+  `RESCUE_STRATEGIES` in `rip.py`; a kind with no entry fails straight away
+  instead of waiting on an image that cannot help.
+- **A rescue image kept on purpose is not rubbish.** A rip with gaps in what
+  it ripped leaves `rescue/keep.json` beside the image so the same disc can
+  fill them in later. `purge_local_files` (the automatic reclaim) must spare
+  it; only a person clearing or deleting the job frees it. A later job may
+  replace a file on the NAS only when it took that image over and read more.
+- **The year a disc was made may rule a film out, never favour one.** A film
+  cannot be newer than its disc (`jobs.disc_year`), but discs of older films
+  are pressed every year, most of all the year a sequel or remake arrives. A
+  change to how films are identified gets replayed against the finished jobs
+  in the real database before it ships: that replay is what caught this.
 - Boolean config keys need coercion in `App.tsx` (`BOOLEAN_CONFIG_KEYS`)
   because the settings form stores every field as a string. Whole-number keys
   go in `NUMERIC_CONFIG_DEFAULTS` in `lib.ts` for the same reason.

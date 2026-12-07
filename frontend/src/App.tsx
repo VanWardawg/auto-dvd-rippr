@@ -2590,6 +2590,50 @@ export default function App() {
                         </small>
                       </label>
                       <label>
+                        <span>Rescue imaging for troublesome discs</span>
+                        <select
+                          value={configDraft.rescue_mode ?? "off"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, rescue_mode: e.target.value }))}
+                        >
+                          <option value="off">Off</option>
+                          <option value="auto">When a rip fails on the drive or disc</option>
+                          <option value="always">Always image the disc first</option>
+                        </select>
+                        <small>
+                          Copies the disc to a file in staging one sector at a time, keeping track of what has
+                          been read, then rips from that copy. A drive dropout or a bad spot costs only the
+                          sectors it hit, and a retry carries on where the last one stopped. DVDs only, and it
+                          needs room in staging for the whole disc as well as the rip.
+                        </small>
+                      </label>
+                      <label>
+                        <span>Rescue passes over unreadable sectors</span>
+                        <input
+                          type="number"
+                          min={0}
+                          value={configDraft.rescue_retry_passes ?? "2"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, rescue_retry_passes: e.target.value }))}
+                        />
+                        <small>
+                          Extra attempts at sectors that would not read. More passes can recover more of a
+                          damaged disc and take longer.
+                        </small>
+                      </label>
+                      <label>
+                        <span>Rescue time on unreadable parts (minutes)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          value={configDraft.rescue_settle_minutes ?? "30"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, rescue_settle_minutes: e.target.value }))}
+                        />
+                        <small>
+                          How long one attempt keeps working on the parts that would not read first time. After
+                          that the copy is ripped if at least 99% of the disc is in it, and Resume spends the
+                          same again on the rest. 0 means no limit.
+                        </small>
+                      </label>
+                      <label>
                         <span>Stop a stalled rip after (minutes)</span>
                         <input
                           type="number"

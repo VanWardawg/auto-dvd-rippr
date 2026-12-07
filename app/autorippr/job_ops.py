@@ -77,6 +77,7 @@ def _tables_referencing_jobs(conn) -> list[tuple[str, str]]:
 # space that gets reclaimed once a job's output is safely on the NAS.
 LOCAL_ARTIFACT_DIRS = (
     "rip_output",
+    "rescue",
     "split_output",
     "finalized",
     "menu_analysis",
@@ -86,11 +87,23 @@ LOCAL_ARTIFACT_DIRS = (
 )
 
 
-def local_artifact_bytes(staging_root: str, job_id: str) -> int:
+# A rescue image kept on purpose (rip.py: `_settle_rescue_image`) carries this
+# marker. The automatic clean-ups leave it; a person clearing or deleting the
+# job takes it with the rest.
+RESCUE_KEEP_MARKER = "keep.json"
+
+
+def _kept_on_purpose(path: Path) -> bool:
+    return path.name == "rescue" and (path / RESCUE_KEEP_MARKER).is_file()
+
+
+def local_artifact_bytes(staging_root: str, job_id: str, *, reclaimable_only: bool = False) -> int:
     """How much disk a job's staged files are currently occupying."""
     job_dir = Path(staging_root) / "jobs" / job_id
     total = 0
     for name in LOCAL_ARTIFACT_DIRS:
+        if reclaimable_only and _kept_on_purpose(job_dir / name):
+            continue
         total += _directory_bytes(job_dir / name)
     return total
 
@@ -108,7 +121,9 @@ def _directory_bytes(path: Path) -> int:
     return total
 
 
-def _remove_local_artifact_dirs(staging_root: str, job_id: str) -> tuple[list[str], int]:
+def _remove_local_artifact_dirs(
+    staging_root: str, job_id: str, *, spare_kept_image: bool = False
+) -> tuple[list[str], int]:
     """Delete the staged directories, reporting what went and how much it freed."""
     job_dir = Path(staging_root) / "jobs" / job_id
     removed: list[str] = []
@@ -116,6 +131,8 @@ def _remove_local_artifact_dirs(staging_root: str, job_id: str) -> tuple[list[st
     for name in LOCAL_ARTIFACT_DIRS:
         path = job_dir / name
         if not path.exists():
+            continue
+        if spare_kept_image and _kept_on_purpose(path):
             continue
         freed += _directory_bytes(path)
         shutil.rmtree(path, ignore_errors=True)
@@ -133,7 +150,7 @@ def purge_local_files(staging_root: str, job_id: str) -> dict[str, Any]:
     would discard the record of where each file landed on the NAS and its
     checksum -- the provenance worth keeping long after the bytes are gone.
     """
-    removed, freed = _remove_local_artifact_dirs(staging_root, job_id)
+    removed, freed = _remove_local_artifact_dirs(staging_root, job_id, spare_kept_image=True)
     return {"job_id": job_id, "removed_paths": removed, "freed_bytes": freed}
 
 
@@ -153,7 +170,7 @@ def summarize_reclaimable(conn, staging_root: str) -> dict[str, Any]:
     for row in rows:
         job_id = str(row["id"])
         try:
-            size = local_artifact_bytes(staging_root, job_id)
+            size = local_artifact_bytes(staging_root, job_id, reclaimable_only=True)
         except OSError:
             continue
         if size <= 0:

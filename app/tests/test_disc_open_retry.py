@@ -7,6 +7,7 @@ disc". The same disc opens a minute later, but the job used to go straight to
 error and sit there until someone pressed Resume.
 """
 
+import dataclasses
 import sys
 import tempfile
 import unittest
@@ -78,6 +79,19 @@ class DiscOpenRetryTests(unittest.TestCase):
         (text, _), calls = self.scan(*[(COULD_NOT_OPEN, {})] * rip.DISC_OPEN_ATTEMPTS)
         self.assertEqual(calls, rip.DISC_OPEN_ATTEMPTS)
         self.assertTrue(rip._could_not_open_disc(text))
+
+    def test_auto_rescue_gives_up_scanning_the_drive_sooner(self) -> None:
+        self.cfg = dataclasses.replace(self.cfg, rescue_mode="auto")
+        _, calls = self.scan(*[(COULD_NOT_OPEN, {})] * rip.DISC_OPEN_ATTEMPTS)
+        self.assertEqual(calls, 2)
+
+    def test_an_image_gets_every_scan_attempt_in_auto_mode(self) -> None:
+        self.cfg = dataclasses.replace(self.cfg, rescue_mode="auto")
+        with patch.object(
+            rip, "_read_makemkv_disc_info", side_effect=[(COULD_NOT_OPEN, {})] * rip.DISC_OPEN_ATTEMPTS
+        ) as read:
+            rip._scan_disc_with_retries(self.conn, self.cfg, self.job_id, "iso:C:/x/disc.iso", None)
+        self.assertEqual(read.call_count, rip.DISC_OPEN_ATTEMPTS)
 
     def test_an_opened_disc_with_no_titles_is_not_retried(self) -> None:
         _, calls = self.scan(("TCOUNT:0\n", {}))
@@ -186,6 +200,36 @@ class DiscOpenRetryTests(unittest.TestCase):
         with patch.object(rip, "DRIVE_WAIT_FOR_DISC_SECONDS", 0), self.assertRaises(rip.RipError) as raised:
             self.wait_for_disc("absent", "absent", "absent")
         self.assertIn("has not shown it again", str(raised.exception))
+
+    def test_a_disc_the_drive_never_showed_is_not_waited_on_for_an_hour(self) -> None:
+        # Descendants 3: MakeMKV saw an empty drive, so did Windows, and the
+        # job waited sixty minutes for a disc to "come back" before saying so.
+        class Empty:
+            def __init__(self, letter):
+                raise rip.rescue.DeviceGone("no media")
+
+        waits = []
+
+        def wait(conn, job_id, drive, disc, delay, **kwargs):
+            waits.append(kwargs)
+            raise rip.RipError("gave up")
+
+        with patch.object(rip.rescue, "WindowsDiscDevice", Empty), patch.object(rip, "_wait_for_disc", wait):
+            with self.assertRaises(rip.RipError):
+                rip._open_rescue_device(self.conn, self.job_id, "D:", "D:", None)
+            with self.assertRaises(rip.RipError):
+                rip._open_rescue_device(self.conn, self.job_id, "D:", "D:", {"volume_serial": 1, "volume_label": "X"})
+        self.assertEqual(waits, [{"give_up_seconds": rip.NEVER_SEEN_WAIT_SECONDS, "never_seen": True}, {}])
+        self.assertLessEqual(rip.NEVER_SEEN_WAIT_SECONDS, 600)
+
+    def test_a_disc_never_shown_is_reported_as_that(self) -> None:
+        with patch.object(rip, "DRIVE_POLL_SECONDS", 0), patch.object(
+            rip, "_disc_presence", return_value="absent"
+        ), self.assertRaises(rip.RipError) as raised:
+            rip._wait_for_disc(self.conn, self.job_id, "D:", None, 0.0, give_up_seconds=0, never_seen=True)
+        self.assertIn("is not showing a disc", str(raised.exception))
+        self.assertIn("put it back in", str(raised.exception))
+        self.assertNotIn("partway through", str(raised.exception))
 
     def test_the_wait_can_be_cancelled(self) -> None:
         transition_job(self.conn, self.job_id, "error")

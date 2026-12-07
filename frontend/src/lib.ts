@@ -537,6 +537,9 @@ export function buildConfigDraft(config?: Record<string, unknown> | null) {
     rip_drive_retries: String(source.rip_drive_retries ?? 8),
     rip_drive_retry_minutes: String(source.rip_drive_retry_minutes ?? 2),
     rip_auto_retries: String(source.rip_auto_retries ?? 1),
+    rescue_mode: String(source.rescue_mode ?? "off"),
+    rescue_retry_passes: String(source.rescue_retry_passes ?? 2),
+    rescue_settle_minutes: String(source.rescue_settle_minutes ?? 30),
     rip_stall_timeout_minutes: String(Math.round(Number(source.rip_stall_timeout_seconds ?? 900) / 60)),
   };
 }
@@ -555,6 +558,8 @@ export const NUMERIC_CONFIG_DEFAULTS: Record<string, number> = {
   rip_drive_retries: 8,
   rip_drive_retry_minutes: 2,
   rip_auto_retries: 1,
+  rescue_retry_passes: 2,
+  rescue_settle_minutes: 30,
 };
 
 export function coerceConfigDraft(draft: Record<string, string>): Record<string, unknown> {

@@ -15,10 +15,13 @@ from datetime import date, datetime, timezone
 from io import StringIO
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from . import rescue
 from .config import AppConfig
 from .makemkv import (
+    MIN_FEATURE_VERSION_MINUTES,
+    disc_kind_from_info,
     feature_versions,
     parse_audio_languages,
     source_name,
@@ -33,7 +36,8 @@ from .makemkv import (
 from .progress import clear_progress, upsert_progress
 from .logger import get_logger
 from .state import append_job_log, get_job, now_iso, set_awaiting_review
-from .tmdb import lookup_movie_runtime_minutes
+from .notify import EVENT_NEEDS_ATTENTION, send_notification
+from .tmdb import TmdbError, identify_job_with_tmdb, job_movie_runtime_minutes, lookup_movie_runtime_minutes
 
 
 log = get_logger("rip")
@@ -56,6 +60,34 @@ class RipTitleMetadata:
     chapter_count: int | None
     source_file: str
     raw_metadata: dict[str, Any]
+
+
+# The file every disc of its kind has, whose date is when the disc was made.
+DISC_DATED_FILES = ("VIDEO_TS/VIDEO_TS.IFO", "BDMV/index.bdmv")
+FIRST_DVD_YEAR = 1996
+
+
+def disc_authored_year(optical_drive: str | None) -> int | None:
+    """
+    The year the disc in the drive was made, or None.
+
+    A disc's files carry the date it was mastered, and a film cannot be newer
+    than the disc it is on: "DESCENDANTS" made in June 2015 is the Disney film
+    of that summer and cannot be a sequel from 2017. Dates outside the life of
+    the format are a mastering tool's default, not a date, and are ignored.
+    """
+    letter = str(optical_drive or "").strip().rstrip("\/")
+    if not letter:
+        return None
+    for name in DISC_DATED_FILES:
+        try:
+            year = datetime.fromtimestamp((Path(letter + "/") / name).stat().st_mtime).year
+        except (OSError, OverflowError, ValueError):
+            continue
+        if FIRST_DVD_YEAR <= year <= date.today().year:
+            return year
+        return None
+    return None
 
 
 def discover_optical_drives() -> list[dict[str, Any]]:
@@ -248,60 +280,10 @@ def execute_rip_job(
         rip_log_text = "MOCK RIP MODE\nCreated fake MKV files for validation.\n"
         disc_info_by_title: dict[int, dict[str, Any]] = {}
     else:
-        source_spec = _build_makemkv_source_spec(optical_drive, disc_index)
-        _ensure_drive_available(conn, job_id, optical_drive)
-        removed = _clear_stale_rip_output(rip_output_dir)
-        if removed:
-            append_job_log(
-                conn=conn,
-                job_id=job_id,
-                level="WARNING",
-                message=f"Removed {removed} stale rip output file(s) before retrying MakeMKV.",
-                from_status=None,
-                to_status=None,
-            )
-            conn.commit()
-        scanned = _disc_info_for_rip(conn, cfg, job_id, source_spec, optical_drive, log_dir)
-        if scanned is None:
-            # The scan was skipped on purpose; "everything" is the plan, not a
-            # fallback worth a warning.
-            disc_info_by_title = {}
-            selection, title_alternates = None, {}
-        else:
-            disc_info_by_title = scanned
-            selection, title_alternates = _plan_title_selection(conn, cfg, job_id, disc_info_by_title)
-        _ensure_space_for_rip(conn, cfg, job_id, disc_info_by_title, selection)
-
-        _ensure_job_still_ripping(conn, job_id)
-        append_job_log(
-            conn=conn,
-            job_id=job_id,
-            level="INFO",
-            message=f"Starting MakeMKV rip{f' from {optical_drive}' if optical_drive else ''} to {rip_output_dir}",
-            from_status=None,
-            to_status=None,
-        )
-        conn.commit()
-        rip_log_text, exit_code = _rip_with_retries(
-            conn=conn,
-            job_id=job_id,
-            auto_retries=cfg.rip_auto_retries,
-            drive_retries=cfg.rip_drive_retries,
-            drive_retry_seconds=cfg.rip_drive_retry_minutes * 60.0,
-            optical_drive=optical_drive,
-            stall_timeout_seconds=cfg.rip_stall_timeout_seconds,
-            makemkv_path=cfg.makemkv_path,
-            output_dir=rip_output_dir,
-            log_path=makemkv_log_path,
-            source_spec=source_spec,
-            timeout_seconds=cfg.rip_timeout_seconds,
-            title_ids=selection,
-            title_alternates=title_alternates,
-            min_title_seconds=cfg.rip_min_title_seconds,
+        rip_log_text, disc_info_by_title = _rip_disc(
+            conn, cfg, job_id, optical_drive, disc_index, job_root, rip_output_dir, log_dir, makemkv_log_path
         )
         log_already_written = True
-        if exit_code != 0:
-            raise RipError(_describe_makemkv_failure(rip_log_text, makemkv_log_path))
         mkv_files = sorted(rip_output_dir.glob("*.mkv"))
 
     if not mkv_files:
@@ -337,6 +319,8 @@ def execute_rip_job(
             )
     _persist_rip_titles(conn, job_id, titles)
     conn.commit()
+    if not mock:
+        _settle_rescue_image(conn, cfg, job_id, job_root, log_dir, rip_log_text, titles)
 
     append_job_log(
         conn=conn,
@@ -368,6 +352,934 @@ def execute_rip_job(
         ],
     }
 
+
+
+def _rip_from_source(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    source_spec: str,
+    optical_drive: str | None,
+    rip_output_dir: Path,
+    log_dir: Path,
+    makemkv_log_path: Path,
+    *,
+    image_disc: dict[str, Any] | None = None,
+    from_image: bool = False,
+) -> tuple[str, dict[int, dict[str, Any]]]:
+    """
+    Scan, choose titles and rip, from the drive or from a rescue image.
+
+    From an image the drive plays no part: nothing waits on it, nothing is
+    retried on its account, and the disc is known by what the image's map
+    recorded rather than by what the drive says now.
+    """
+    _ensure_drive_available(conn, job_id, optical_drive, need_media=not from_image)
+    disc = image_disc if from_image else _disc_identity(optical_drive)
+    kept = _begin_finished_titles(log_dir, rip_output_dir, disc, cfg.rip_min_title_seconds)
+    if kept:
+        append_job_log(
+            conn=conn,
+            job_id=job_id,
+            level="INFO",
+            message=(
+                f"Keeping {len(kept)} title(s) an earlier attempt finished ripping from this disc "
+                f"({', '.join(sorted(kept))}); only the rest will be ripped."
+            ),
+            from_status=None,
+            to_status=None,
+        )
+    removed = _clear_stale_rip_output(rip_output_dir, keep=kept)
+    if removed:
+        append_job_log(
+            conn=conn,
+            job_id=job_id,
+            level="WARNING",
+            message=f"Removed {removed} stale rip output file(s) before retrying MakeMKV.",
+            from_status=None,
+            to_status=None,
+        )
+        conn.commit()
+    scanned = _disc_info_for_rip(
+        conn, cfg, job_id, source_spec, optical_drive, log_dir, from_image=from_image
+    )
+    if scanned is None:
+        # The scan was skipped on purpose; "everything" is the plan, not a
+        # fallback worth a warning.
+        disc_info_by_title: dict[int, dict[str, Any]] = {}
+        selection, title_alternates = None, {}
+    elif not scanned and not from_image and cfg.rescue_mode == "auto":
+        # Scans that could not read the disc are the drive trouble rescue
+        # imaging is for. Ripping every title blind from the same
+        # drive first costs up to another hour before it fails too.
+        raise RipError(SCAN_FAILED_FOR_RESCUE)
+    else:
+        disc_info_by_title = scanned
+        selection, title_alternates = _plan_title_selection(conn, cfg, job_id, disc_info_by_title)
+    confirm_film_after_scan(conn, cfg, job_id, disc_info_by_title, selection)
+    _ensure_space_for_rip(conn, cfg, job_id, disc_info_by_title, selection)
+
+    _ensure_job_still_ripping(conn, job_id)
+    where = " from the disc image" if from_image else (f" from {optical_drive}" if optical_drive else "")
+    append_job_log(
+        conn=conn,
+        job_id=job_id,
+        level="INFO",
+        message=f"Starting MakeMKV rip{where} to {rip_output_dir}",
+        from_status=None,
+        to_status=None,
+    )
+    conn.commit()
+    drive_retries = cfg.rip_drive_retries
+    if from_image:
+        drive_retries = 0
+    elif cfg.rescue_mode == "auto":
+        # One more go at the drive, then the image; not eight spaced-out ones.
+        drive_retries = min(drive_retries, 1)
+    rip_log_text, exit_code = _rip_with_retries(
+        conn=conn,
+        job_id=job_id,
+        auto_retries=0 if from_image else cfg.rip_auto_retries,
+        drive_retries=drive_retries,
+        drive_retry_seconds=cfg.rip_drive_retry_minutes * 60.0,
+        optical_drive=None if from_image else optical_drive,
+        stall_timeout_seconds=cfg.rip_stall_timeout_seconds,
+        makemkv_path=cfg.makemkv_path,
+        output_dir=rip_output_dir,
+        log_path=makemkv_log_path,
+        source_spec=source_spec,
+        timeout_seconds=cfg.rip_timeout_seconds,
+        title_ids=selection,
+        title_alternates=title_alternates,
+        min_title_seconds=cfg.rip_min_title_seconds,
+    )
+    if exit_code != 0:
+        raise RipError(_describe_makemkv_failure(rip_log_text, makemkv_log_path))
+    return rip_log_text, disc_info_by_title
+
+
+# ---- rescue imaging: rip from a resumable copy of the disc (rescue.py)
+
+RESCUE_DIR = "rescue"
+SCAN_FAILED_FOR_RESCUE = "MakeMKV could not scan the disc from the drive"
+RESCUE_IMAGE = "disc.iso"
+RESCUE_MAP = "disc.map.json"
+# Left in the rescue folder by a rip that used the image, for the step that
+# decides whether the image is deleted or kept.
+RESCUE_RIPPED_FLAG = "ripped-from-image"
+# The largest DVD is 8.5 GB. Anything bigger is a Blu-ray, whose image has not
+# been shown to open in MakeMKV without the drive.
+RESCUE_MAX_DISC_BYTES = 9_400_000_000
+# Below this share of the disc read, the image is not ripped: too much of the
+# film would be missing. Resume goes on reading from where it stopped.
+RESCUE_MIN_GOOD_FRACTION = 0.99
+RESCUE_DISC_SETTLE_SECONDS = 20.0
+
+
+def _rescue_started(rescue_dir: Path) -> bool:
+    return (rescue_dir / RESCUE_MAP).is_file() and (rescue_dir / RESCUE_IMAGE).is_file()
+
+
+def _rescue_might_help(message: str, log_dir: Path) -> bool:
+    """
+    Whether a failed rip from the drive is the kind rescue imaging is for.
+
+    Not a cancelled job, a full staging folder, a drive in use or an empty
+    drive, and not a failure a second read cannot cure, such as an expired key.
+    Everything else from MakeMKV on a disc that is in the drive is a read
+    problem of one sort or another.
+    """
+    lowered = message.lower()
+    if any(
+        phrase in lowered
+        for phrase in (
+            "cancelled or no longer active",
+            "not enough space",
+            "already being used",
+            "no disc detected",
+            "was not found",
+            "different disc",
+        )
+    ):
+        return False
+    logs = ""
+    for name in ("makemkv.log", "makemkv_disc_info.log"):
+        try:
+            logs += (log_dir / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    return not _failure_is_permanent(message + logs)
+
+
+def _rip_disc(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    optical_drive: str | None,
+    disc_index: int,
+    job_root: Path,
+    rip_output_dir: Path,
+    log_dir: Path,
+    makemkv_log_path: Path,
+) -> tuple[str, dict[int, dict[str, Any]]]:
+    """
+    The rip, from the drive or -- depending on rescue_mode -- from an image.
+
+    "auto" tries the drive first and turns to the image when that fails on the
+    drive or the disc. Once an image has been started for a job, later
+    attempts go straight back to it: that is where the progress is.
+    """
+    source_spec = _build_makemkv_source_spec(optical_drive, disc_index)
+    rescue_dir = job_root / RESCUE_DIR
+    mode = cfg.rescue_mode
+    if mode != "off" and not _rescue_started(rescue_dir):
+        _adopt_kept_image(conn, cfg, job_id, optical_drive, rescue_dir, log_dir)
+    image_first = mode == "always" or (mode == "auto" and _rescue_started(rescue_dir))
+    drive_error: RipError | None = None
+    if not image_first:
+        try:
+            return _rip_from_source(
+                conn, cfg, job_id, source_spec, optical_drive, rip_output_dir, log_dir, makemkv_log_path
+            )
+        except RipError as exc:
+            if mode != "auto" or not _rescue_might_help(str(exc), log_dir):
+                raise
+            drive_error = exc
+
+    kind = _scanned_disc_kind(log_dir)
+    strategy = RESCUE_STRATEGIES.get(kind or DEFAULT_RESCUE_KIND)
+    if strategy is None and drive_error is not None:
+        # Dumbo, a Blu-ray, lost its drive two minutes in and then sat for an
+        # hour waiting to be imaged, which could not have helped it.
+        append_job_log(
+            conn=conn,
+            job_id=job_id,
+            level="INFO",
+            message=(
+                f"Rescue imaging has no way to help with a {DISC_KIND_NAMES.get(kind, kind)} yet, "
+                "so the job stops here instead of waiting on one."
+            ),
+            from_status=None,
+            to_status=None,
+        )
+        conn.commit()
+        raise drive_error
+    source = (
+        strategy(conn, cfg, job_id, optical_drive, rescue_dir, after_failure=drive_error) if strategy else None
+    )
+    if source is None:
+        if drive_error is not None:
+            raise drive_error
+        return _rip_from_source(
+            conn, cfg, job_id, source_spec, optical_drive, rip_output_dir, log_dir, makemkv_log_path
+        )
+    result = _rip_from_source(
+        conn,
+        cfg,
+        job_id,
+        source.spec,
+        optical_drive,
+        rip_output_dir,
+        log_dir,
+        makemkv_log_path,
+        image_disc=source.disc,
+        from_image=True,
+    )
+    # What becomes of the image -- as large as the disc -- is decided once the
+    # ripped titles are known: `_settle_rescue_image`.
+    try:
+        (rescue_dir / RESCUE_RIPPED_FLAG).write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+@dataclass(frozen=True)
+class RescueSource:
+    """A copy of a disc that MakeMKV can be pointed at in place of the drive."""
+
+    spec: str  # MakeMKV's source argument, e.g. "iso:<path to disc.iso>"
+    disc: dict[str, Any] | None  # the disc it was made from, as `_disc_identity` gives it
+
+
+def _rescue_dvd(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    optical_drive: str | None,
+    rescue_dir: Path,
+    *,
+    after_failure: RipError | None = None,
+) -> RescueSource | None:
+    made = _make_rescue_image(conn, cfg, job_id, optical_drive, rescue_dir, after_failure=after_failure)
+    if made is None:
+        return None
+    image_path, image_disc = made
+    return RescueSource(spec=f"iso:{image_path}", disc=image_disc)
+
+
+# The one place that says how each kind of disc is rescued. A strategy takes
+# (conn, cfg, job_id, optical_drive, rescue_dir, *, after_failure) and returns
+# a RescueSource, or None when it does not apply and the ordinary rip should
+# stand. A kind with no entry is not rescued at all: a sector copy of a
+# Blu-ray was read perfectly (Dumbo, 2026-12-06) and MakeMKV would not open
+# it, so there is nothing to wait an hour for.
+RESCUE_STRATEGIES: dict[str, Callable[..., RescueSource | None]] = {"dvd": _rescue_dvd}
+# What a disc is taken for when no scan has said: "always" images before any
+# scan, and the DVD strategy turns away a disc too large to be one.
+DEFAULT_RESCUE_KIND = "dvd"
+DISC_KIND_NAMES = {"dvd": "DVD", "bluray": "Blu-ray"}
+
+
+def _scanned_disc_kind(log_dir: Path) -> str | None:
+    """
+    The kind of disc, from the scan this job saved. Read from the log rather
+    than the drive because it is asked when the drive has just lost the disc.
+    """
+    try:
+        text = (log_dir / "makemkv_disc_info.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return disc_kind_from_info(text)
+
+
+def _settle_rescue_image(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    job_root: Path,
+    log_dir: Path,
+    rip_log_text: str,
+    titles: list[RipTitleMetadata],
+) -> None:
+    """
+    After a rip from an image: delete the image, or keep it if the rip has
+    holes in it that another read of the disc might fill.
+
+    Brother Bear 2 ripped with three stretches of the film missing, the image
+    was deleted as finished with, and the only way to do better was another
+    hour of imaging from nothing. Never allowed to fail the job.
+    """
+    rescue_dir = job_root / RESCUE_DIR
+    image_path = rescue_dir / RESCUE_IMAGE
+    flag = rescue_dir / RESCUE_RIPPED_FLAG
+    if not flag.is_file() or not image_path.is_file():
+        return
+    try:
+        flag.unlink()
+    except OSError:
+        pass
+    try:
+        gaps = _rip_gaps(image_path, log_dir, rip_log_text, titles)
+    except Exception:  # noqa: BLE001 - a description must never fail the rip
+        log.exception("could not work out what the rip lost", extra={"job_id": job_id})
+        gaps = None
+    try:
+        if not gaps:
+            image_path.unlink()
+            (rescue_dir / rescue.KEEP_MARKER).unlink(missing_ok=True)
+            (log_dir / rescue.GAPS_RECORD).unlink(missing_ok=True)
+            return
+        image_bytes = image_path.stat().st_size
+        message = (
+            f"{gaps['summary']} The disc image is kept ({image_bytes / 1e9:.1f} GB in {rescue_dir}) so the "
+            "missing parts can be filled in: clean the disc, or put it in another drive, and start it again "
+            "-- only what is missing is read, and the file on the NAS is replaced if more of it comes out. "
+            "Deleting this job, or clearing its staged files, frees the image."
+        )
+        record = dict(gaps, image_bytes=image_bytes, job_id=job_id)
+        (rescue_dir / rescue.KEEP_MARKER).write_text(json.dumps(record, indent=1), encoding="utf-8")
+        (log_dir / rescue.GAPS_RECORD).write_text(json.dumps(record, indent=1), encoding="utf-8")
+        append_job_log(conn=conn, job_id=job_id, level="WARNING", message=message, from_status=None, to_status=None)
+        conn.commit()
+    except (OSError, sqlite3.Error):
+        log.exception("could not settle the rescue image", extra={"job_id": job_id})
+
+
+def _rip_gaps(
+    image_path: Path, log_dir: Path, rip_log_text: str, titles: list[RipTitleMetadata]
+) -> dict[str, Any] | None:
+    """What the rip lost to unread sectors: a summary and the spots, or None."""
+    text = rip_log_text or ""
+    if "MSG:4004" not in text:
+        try:
+            text = (log_dir / "makemkv.log").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    spots = rescue.corrupt_spots(text)
+    if not spots:
+        return None
+    lost_bytes = sum(end - start for _, start, end in spots)
+    times: list[float | None] = [None] * len(spots)
+    ripped_bytes = 0
+    for title in titles:
+        try:
+            ripped_bytes += Path(title.source_file).stat().st_size
+        except OSError:
+            pass
+    ripped_seconds = sum(float(title.duration_seconds or 0) for title in titles)
+    lengths = [rescue.lost_seconds(end - start, ripped_seconds, ripped_bytes) for _, start, end in spots]
+    if len(titles) == 1:
+        try:
+            title_bytes = ripped_bytes
+            files = rescue.image_files(image_path)
+            times = [rescue.spot_seconds(spot, files, titles[0].duration_seconds, title_bytes) for spot in spots]
+        except Exception:  # noqa: BLE001 - the time is a nicety
+            times = [None] * len(spots)
+    what = "The film" if len(titles) == 1 else "What was ripped"
+    summary = (
+        f"{what} has {len(spots)} gap(s) where the disc could not be read "
+        f"({max(lost_bytes / 1048576.0, 0.1):.1f} MB in all)"
+    )
+    known = [seconds for seconds in times if seconds is not None]
+    if known and len(known) == len(times):
+        minutes = sorted({int(seconds // 60) for seconds in known})
+        summary += ", roughly " + _join_words([str(m) for m in minutes]) + " min in"
+    else:
+        summary += ", in " + _join_words(sorted({name.rsplit("/", 1)[-1] for name, _, _ in spots}))
+    summary += _gap_lengths_text(lengths)
+    return {
+        "summary": summary,
+        "spots": [
+            {
+                "file": name,
+                "start": start,
+                "end": end,
+                "seconds": None if seconds is None else round(seconds),
+                "lost_seconds": None if length is None else round(length, 2),
+            }
+            for (name, start, end), seconds, length in zip(spots, times, lengths)
+        ],
+    }
+
+
+def _gap_lengths_text(lengths: list[float | None]) -> str:
+    """
+    How long the gaps are, which is what decides whether they matter: a skip
+    of a fifth of a second and a missing minute are both "a gap".
+    """
+    known = [length for length in lengths if length is not None]
+    if not known or len(known) != len(lengths):
+        return "; how much playing time is missing could not be worked out."
+    longest = max(known)
+    if longest < 1.0:
+        each = "it is" if len(known) == 1 else "each is"
+        return f"; {each} well under a second of playing time (the longest about {longest:.1f} s), a brief skip."
+    amount = f"{longest:.0f} seconds" if longest < 90 else f"{longest / 60:.1f} minutes"
+    if len(known) == 1:
+        return f"; about {amount} of playing time is missing."
+    total = sum(known)
+    total_text = f"{total:.0f} seconds" if total < 90 else f"{total / 60:.1f} minutes"
+    return f"; the longest is about {amount} of playing time, and about {total_text} is missing in all."
+
+
+def _join_words(words: list[str]) -> str:
+    if len(words) <= 1:
+        return "".join(words)
+    return ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def _adopt_kept_image(
+    conn, cfg: AppConfig, job_id: str, optical_drive: str | None, rescue_dir: Path, log_dir: Path
+) -> None:
+    """
+    Take over the image an earlier job kept for the disc now in the drive.
+
+    A job that finished with gaps is done and cannot be resumed; the disc
+    coming back, cleaned or in another drive, starts a new job. That job
+    carries on from the earlier image instead of reading 8 GB again for the
+    sake of 1 MB. Best effort: any trouble and the job images from nothing.
+    """
+    try:
+        markers = [
+            marker
+            for marker in (Path(cfg.staging_root) / "jobs").glob(f"*/{RESCUE_DIR}/{rescue.KEEP_MARKER}")
+            if marker.parent != rescue_dir
+        ]
+        if not markers:
+            return
+        disc = _disc_identity(optical_drive)
+        if not disc:
+            return
+        for marker in markers:
+            kept_dir = marker.parent
+            saved = rescue.load_state(kept_dir / RESCUE_MAP)
+            if not saved or not (kept_dir / RESCUE_IMAGE).is_file():
+                continue
+            kept_disc = saved.get("disc") or {}
+            if int(kept_disc.get("volume_serial") or 0) != disc["volume_serial"]:
+                continue
+            if str(kept_disc.get("volume_label") or "").strip() != disc["volume_label"].strip():
+                continue
+            rescue_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(kept_dir / RESCUE_IMAGE), str(rescue_dir / RESCUE_IMAGE))
+            shutil.move(str(kept_dir / RESCUE_MAP), str(rescue_dir / RESCUE_MAP))
+            marker.unlink(missing_ok=True)
+            earlier_job = kept_dir.parent.name
+            (log_dir / rescue.REPLACES_RECORD).write_text(
+                json.dumps({"job_id": earlier_job, "good_sectors": saved["map"].count(rescue.GOOD)}),
+                encoding="utf-8",
+            )
+            missing = saved["map"].total_sectors - saved["map"].count(rescue.GOOD)
+            append_job_log(
+                conn=conn,
+                job_id=job_id,
+                level="INFO",
+                message=(
+                    f"This disc was ripped before (job {earlier_job[:8]}) with gaps, and its image was kept. "
+                    f"Carrying on from that image: only the {_megabytes_text(missing)} still missing is read."
+                ),
+                from_status=None,
+                to_status=None,
+            )
+            conn.commit()
+            return
+    except (OSError, sqlite3.Error, ValueError, KeyError):
+        log.exception("could not take over a kept rescue image", extra={"job_id": job_id})
+
+
+def _make_rescue_image(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    optical_drive: str | None,
+    rescue_dir: Path,
+    *,
+    after_failure: RipError | None = None,
+) -> tuple[Path, dict[str, Any] | None] | None:
+    """
+    Read the disc into an image, resuming an earlier one. Returns the image
+    and the disc it was made from, or None when rescue imaging does not apply
+    here (no drive letter, not Windows, not a DVD) and the ordinary rip should
+    stand.
+    """
+    letter = (optical_drive or "").strip().rstrip("\\/").upper()
+    if not letter or platform.system().lower() != "windows":
+        return None
+    image_path = rescue_dir / RESCUE_IMAGE
+    map_path = rescue_dir / RESCUE_MAP
+    disc = _disc_identity(optical_drive)
+
+    def note(level: str, message: str) -> None:
+        append_job_log(conn=conn, job_id=job_id, level=level, message=message, from_status=None, to_status=None)
+        conn.commit()
+
+    saved = rescue.load_state(map_path) if image_path.is_file() else None
+    if saved and saved["map"].complete and saved["map"].count(rescue.BAD) == 0:
+        saved_disc = saved.get("disc") or {}
+        if disc is None or rescue.same_disc(saved_disc, dict(disc, total_sectors=saved_disc.get("total_sectors"))):
+            note("INFO", "Using the complete disc image an earlier attempt made; the drive is not needed.")
+            return image_path, _image_disc_identity(saved_disc)
+
+    if after_failure is not None:
+        note(
+            "WARNING",
+            f"The rip from the drive failed ({str(after_failure)[:300]}). Switching to rescue imaging: "
+            "the disc is copied to a file sector by sector, keeping what reads, and ripped from that copy.",
+        )
+    try:
+        device = _open_rescue_device(conn, job_id, letter, optical_drive, disc)
+    except OSError:
+        return None
+    try:
+        total_bytes = device.total_sectors() * rescue.SECTOR_BYTES
+        if total_bytes > RESCUE_MAX_DISC_BYTES:
+            note(
+                "INFO",
+                f"Rescue imaging is for DVDs only so far and this disc is {total_bytes / 1e9:.1f} GB; "
+                "ripping it from the drive as usual.",
+            )
+            return None
+        resuming = bool(saved) and rescue.same_disc(
+            saved.get("disc"), dict(disc or {}, total_sectors=device.total_sectors())
+        )
+        have_bytes = saved["map"].count(rescue.GOOD) * rescue.SECTOR_BYTES if resuming else 0
+        _ensure_space_for_image(cfg, total_bytes, new_image=not resuming)
+        if resuming:
+            note(
+                "INFO",
+                f"Resuming the disc image: {have_bytes / 1e9:.2f} of {total_bytes / 1e9:.2f} GB "
+                "was read by earlier attempts and is kept.",
+            )
+        else:
+            note("INFO", f"Reading the disc into an image ({total_bytes / 1e9:.2f} GB) at {image_path}.")
+        result = _run_rescue(conn, cfg, job_id, device, image_path, map_path, optical_drive, disc)
+    finally:
+        device.close()
+
+    missing = result.bad_sectors + result.unsettled_sectors
+    summary = (
+        f"{result.good_fraction * 100:.3f}% of the disc read; {missing} sector(s) "
+        f"({missing * rescue.SECTOR_BYTES / 1048576:.1f} MB) not read"
+        + (f", {result.unsettled_sectors} of them not yet tried to the end" if result.unsettled_sectors else "")
+        + f"; {result.dropouts} drive dropout(s); {result.seconds / 60:.0f} min of reading in all."
+    )
+    if result.good_fraction < RESCUE_MIN_GOOD_FRACTION:
+        raise RipError(
+            f"The disc image is not complete enough to rip: {summary} Press Resume to go on from here -- "
+            "what has been read is kept, and the unreadable parts are tried again. The same disc in a "
+            "different drive continues the same image."
+        )
+    saved = rescue.load_state(map_path) or {}
+    note("WARNING" if missing else "INFO", f"Disc image finished: {summary}{_where_the_gaps_are(image_path, saved)}")
+    return image_path, _image_disc_identity(saved.get("disc") or {})
+
+
+def _where_the_gaps_are(image_path: Path, saved: dict[str, Any]) -> str:
+    """
+    A sentence naming the files the unread sectors fall in, or "".
+
+    "320 sectors not read" says nothing about whether the film survived.
+    "VIDEO_TS/VTS_06_1.VOB" does: the film is the title set with the gigabyte
+    files, and a few megabytes missing from anything else is an extra.
+    """
+    rescue_map = saved.get("map")
+    if rescue_map is None:
+        return ""
+    gaps = [(start, length) for start, length, status in rescue_map.ranges() if status != rescue.GOOD]
+    if not gaps:
+        return ""
+    try:
+        lost = rescue.files_missing_sectors(rescue.image_files(image_path), gaps)
+    except Exception:  # noqa: BLE001 - a description must never fail the rip
+        return ""
+    if not lost:
+        return " The unread sectors are not in any file on the disc."
+    megabyte = 1048576.0
+    named = ", ".join(
+        f"{path} ({count * rescue.SECTOR_BYTES / megabyte:.1f} MB)" for path, count in lost[:6]
+    )
+    more = f", and {len(lost) - 6} more" if len(lost) > 6 else ""
+    return f" The unread sectors are in: {named}{more}."
+
+
+def _image_disc_identity(saved_disc: dict[str, Any]) -> dict[str, Any] | None:
+    """The same shape `_disc_identity` gives, from what the image's map recorded."""
+    if not saved_disc.get("volume_serial"):
+        return None
+    return {
+        "volume_serial": int(saved_disc["volume_serial"]),
+        "volume_label": str(saved_disc.get("volume_label") or ""),
+    }
+
+
+def _ensure_space_for_image(cfg: AppConfig, total_bytes: int, *, new_image: bool) -> None:
+    try:
+        free_bytes = shutil.disk_usage(cfg.staging_root).free
+    except OSError:
+        return
+    # The image, unless it is already there, and a rip that can be as large.
+    required = total_bytes * (2 if new_image else 1)
+    if free_bytes < required:
+        raise RipError(
+            f"Not enough space in {cfg.staging_root} for a rescue image: it needs about "
+            f"{required / (1024 ** 3):.1f} GB and {free_bytes / (1024 ** 3):.1f} GB is free. Free some space "
+            "(completed jobs can be cleared from the sidebar) and start the job again."
+        )
+
+
+# How long a drive that has shown no disc at all since the job began is given
+# to show one before the job stops and says so.
+NEVER_SEEN_WAIT_SECONDS = 300.0
+
+
+def _open_rescue_device(conn, job_id: str, letter: str, optical_drive: str | None, disc: dict[str, Any] | None):
+    """
+    Open the raw drive, waiting out a drive that is not showing the disc.
+
+    A disc that was being read and dropped out is worth an hour's patience:
+    drives come back. A drive that never showed the disc in the first place
+    (``disc`` is None: Windows had no volume to name) is a disc that did not
+    seat or spin up, and waiting does not fix that -- Descendants 3 sat for an
+    hour "waiting for D: to show the disc again" having never been seen, and
+    only then told anyone. That case gets five minutes and a plain message.
+    """
+    while True:
+        try:
+            device = rescue.WindowsDiscDevice(letter)
+            device.total_sectors()
+            return device
+        except rescue.DeviceGone:
+            if disc is None:
+                _wait_for_disc(
+                    conn,
+                    job_id,
+                    optical_drive,
+                    disc,
+                    RESCUE_DISC_SETTLE_SECONDS,
+                    give_up_seconds=NEVER_SEEN_WAIT_SECONDS,
+                    never_seen=True,
+                )
+                continue
+            _wait_for_disc(conn, job_id, optical_drive, disc, RESCUE_DISC_SETTLE_SECONDS)
+        except rescue.ReadError as exc:
+            raise RipError(f"Could not open {letter} to image the disc: {exc}") from exc
+
+
+# How long MakeMKV is given to open the disc when all that is wanted of it is
+# the side effect: a drive that has authenticated once hands over protected
+# sectors to anyone until the disc is next ejected or dropped.
+UNLOCK_TIMEOUT_SECONDS = 600
+
+
+def unlock_drive_with_makemkv(
+    cfg: AppConfig,
+    optical_drive: str | None,
+    released=None,
+    should_continue=None,
+) -> bool:
+    """
+    Have MakeMKV open the disc so that the drive releases protected sectors.
+
+    A DVD drive refuses raw reads of scrambled sectors -- Windows reports "the
+    read failed because the sector is encrypted" -- until a player has
+    authenticated with it. MakeMKV does that as part of opening a disc, and
+    the drive then stays unlocked. Nothing is decrypted here: the image holds
+    the sectors as they are on the disc, and MakeMKV decrypts them when it
+    rips the image, exactly as it would from the drive.
+
+    `released` says whether the drive has let go yet. Authentication is the
+    first thing MakeMKV does and the title scan after it can take minutes on a
+    bad drive, so MakeMKV is stopped as soon as `released()` is true.
+    """
+    makemkv = _resolve_makemkv_cli_path(cfg.makemkv_path)
+    if not makemkv.exists():
+        return False
+    cmd = [
+        str(makemkv),
+        "-r",
+        f"--minlength={cfg.rip_min_title_seconds}",
+        "info",
+        _build_makemkv_source_spec(optical_drive, 0),
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return False
+    deadline = time.monotonic() + UNLOCK_TIMEOUT_SECONDS
+    try:
+        while proc.poll() is None and time.monotonic() < deadline:
+            if should_continue is not None and not should_continue():
+                return False
+            if released is not None and released():
+                return True
+            time.sleep(2.0)
+        return bool(released()) if released is not None else proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def _run_rescue(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    device,
+    image_path: Path,
+    map_path: Path,
+    optical_drive: str | None,
+    disc: dict[str, Any] | None,
+):
+    """
+    Run the copy on a worker thread while this one keeps the job alive.
+
+    A read from a failing drive can block for minutes. The database connection
+    belongs to this thread, so this is where the heartbeat is written, the job
+    is checked for cancellation, and a lost disc is waited for; the worker
+    only reads sectors and says what it needs.
+    """
+    latest: dict[str, Any] = {}
+    cancel = threading.Event()
+    wants_disc = threading.Event()
+    disc_back = threading.Event()
+    wants_unlock_note = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def wait_for_disc() -> None:
+        disc_back.clear()
+        wants_disc.set()
+        while not disc_back.wait(0.5):
+            if cancel.is_set():
+                raise rescue.RescueCancelled()
+        if cancel.is_set():
+            raise rescue.RescueCancelled()
+
+    def unlock(released) -> None:
+        # MakeMKV runs here, on the worker; only the note for the log crosses.
+        wants_unlock_note.set()
+        unlock_drive_with_makemkv(cfg, optical_drive, released, lambda: not cancel.is_set())
+
+    def work() -> None:
+        try:
+            outcome["result"] = rescue.rescue_disc(
+                device,
+                image_path,
+                map_path,
+                disc=disc,
+                options=rescue.RescueOptions(
+                    retry_passes=cfg.rescue_retry_passes,
+                    settle_budget_seconds=cfg.rescue_settle_minutes * 60.0,
+                ),
+                should_continue=lambda: not cancel.is_set(),
+                on_progress=latest.update,
+                wait_for_disc=wait_for_disc,
+                unlock=unlock,
+            )
+        except BaseException as exc:  # noqa: BLE001 - handed to the waiting thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=work, name="rescue-image", daemon=True)
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(1.0)
+            if wants_disc.is_set():
+                wants_disc.clear()
+                append_job_log(
+                    conn=conn,
+                    job_id=job_id,
+                    level="WARNING",
+                    message=(
+                        "The drive lost the disc while imaging it. Waiting for it to come back; "
+                        "everything read so far is kept and the copy carries on from the same place."
+                    ),
+                    from_status=None,
+                    to_status=None,
+                )
+                conn.commit()
+                _wait_for_disc(conn, job_id, optical_drive, disc, RESCUE_DISC_SETTLE_SECONDS)
+                disc_back.set()
+                continue
+            _ensure_job_still_ripping(conn, job_id)
+            if wants_unlock_note.is_set():
+                wants_unlock_note.clear()
+                latest["phase"] = "unlocking the drive"
+                append_job_log(
+                    conn=conn,
+                    job_id=job_id,
+                    level="INFO",
+                    message=(
+                        "The drive is refusing copy-protected sectors, as it does until a player has opened "
+                        "the disc. Having MakeMKV open it, then carrying on with the copy."
+                    ),
+                    from_status=None,
+                    to_status=None,
+                )
+                conn.commit()
+            _write_rescue_progress(conn, job_id, latest)
+    except BaseException:
+        cancel.set()
+        disc_back.set()
+        # Give it a moment to save the map; a read stuck in the drive is left
+        # behind rather than waited on.
+        worker.join(15.0)
+        raise
+    error = outcome.get("error")
+    if isinstance(error, rescue.RescueCancelled):
+        raise RipError(f"Rip cancelled or no longer active for job {job_id}.")
+    if isinstance(error, rescue.RescueLocked):
+        raise RipError(
+            "The drive would not release the disc's copy-protected sectors, even after MakeMKV opened the "
+            "disc, so it could not be imaged. What was read is kept. Reseat the disc and press Resume."
+        )
+    if isinstance(error, (rescue.ReadError, rescue.DeviceGone, OSError)):
+        raise RipError(f"Imaging the disc failed: {error}. Press Resume to carry on from where it stopped.")
+    if error is not None:
+        raise error
+    return outcome["result"]
+
+
+def _megabytes_text(sectors: int) -> str:
+    megabytes = sectors * rescue.SECTOR_BYTES / 1048576.0
+    return f"{megabytes:.0f} MB" if megabytes >= 10 else f"{max(megabytes, 0.1):.1f} MB"
+
+
+def _rescue_progress_detail(snapshot: dict[str, Any]) -> str:
+    """
+    One line for the job screen about where the imaging has got to.
+
+    Written from this thread every second, not only when a read comes back: a
+    read of a damaged block can sit in the drive for six minutes, and the time
+    left has to keep counting down through it.
+    """
+    phase = str(snapshot.get("phase") or "starting")
+    total = int(snapshot.get("total_sectors") or 0)
+    if not total:
+        return f"Imaging the disc: {phase}"
+    good = int(snapshot.get("good_sectors") or 0)
+    held_back = int(snapshot.get("bad_sectors") or 0) + int(snapshot.get("suspect_sectors") or 0)
+    dropouts = int(snapshot.get("dropouts") or 0)
+    dropped = f" The drive has dropped out {dropouts} time(s) and been waited for." if dropouts else ""
+    if phase in ("copying", "unlocking the drive", "done"):
+        detail = f"Imaging the disc: {phase}, {_percent_read(good, total)} read."
+        if held_back:
+            detail += f" {_megabytes_text(held_back)} would not read and will be tried again at the end."
+        return detail + dropped
+    unread = total - good
+    detail = (
+        f"Disc image {_percent_read(good, total)} read. Going back over {_megabytes_text(unread)} "
+        f"the drive struggles with ({phase}); one try can take several minutes."
+    )
+    deadline = snapshot.get("settle_deadline")
+    if deadline is not None:
+        minutes = max(0.0, float(deadline) - time.monotonic()) / 60.0
+        after = (
+            "the rip starts from the image"
+            if good / total >= RESCUE_MIN_GOOD_FRACTION
+            else "it stops, and Resume carries on"
+        )
+        if minutes >= 1:
+            detail += f" If they still will not read, {after} in about {minutes:.0f} min."
+        else:
+            detail += f" Time is up on these: {after} once the read in hand returns."
+    return detail + dropped
+
+
+def _percent_read(good: int, total: int) -> str:
+    # Never "100%" while something is missing.
+    percent = 100.0 * good / total
+    if good < total and percent > 99.99:
+        percent = 99.99
+    return f"{percent:.2f}%"
+
+
+def _write_rescue_progress(conn, job_id: str, latest: dict[str, Any]) -> None:
+    """The heartbeat for the imaging phase. Never allowed to fail the copy."""
+    snapshot = dict(latest)
+    megabyte = 1048576.0
+    total = float(snapshot.get("total_sectors") or 0) * rescue.SECTOR_BYTES / megabyte
+    good = float(snapshot.get("good_sectors") or 0) * rescue.SECTOR_BYTES / megabyte
+    detail = _rescue_progress_detail(snapshot)
+    rate = snapshot.get("bytes_per_second")
+    try:
+        upsert_progress(
+            conn,
+            job_id,
+            stage="ripping",
+            kind="rescue",
+            current_units=good if total else None,
+            total_units=total or None,
+            unit="mb",
+            rate_per_second=(float(rate) / megabyte) if rate else None,
+            eta_seconds=snapshot.get("eta_seconds"),
+            detail=detail,
+        )
+        conn.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now_iso(), job_id))
+        conn.commit()
+    except sqlite3.Error:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
 
 
 def _expected_title_count_from_logs(conn, job_id: str) -> int | None:
@@ -411,6 +1323,20 @@ def recover_completed_rip(conn, cfg: AppConfig, job_id: str) -> dict[str, Any] |
     if not mkv_files:
         return None
 
+    # A rip refused for failing to save part of the disc leaves the titles it
+    # did save behind. Resume must rip again, not adopt them.
+    if PARTIAL_SAVE_NOTE in log_text:
+        append_job_log(
+            conn=conn,
+            job_id=job_id,
+            level="WARNING",
+            message="Not recovering the last rip: MakeMKV failed to save part of the disc. Ripping it again.",
+            from_status=None,
+            to_status=None,
+        )
+        conn.commit()
+        return None
+
     # "Copy complete." is written per makemkvcon invocation, and a multi-title
     # rip runs one invocation per title -- so a pipeline killed *between*
     # titles leaves a log whose last invocation finished cleanly. One title of
@@ -426,7 +1352,7 @@ def recover_completed_rip(conn, cfg: AppConfig, job_id: str) -> dict[str, Any] |
             level="WARNING",
             message=(
                 f"Not recovering a partial rip: {len(mkv_files)} of {expected} "
-                "planned title(s) present. The disc will be re-ripped."
+                "planned title(s) present. The missing ones will be ripped."
             ),
             from_status=None,
             to_status=None,
@@ -711,6 +1637,100 @@ def _plan_title_selection(
     return selection.title_ids, selection.alternates
 
 
+FILM_CHOICE_OFFERED = "Still not sure which film this is"
+
+
+def confirm_film_after_scan(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    disc_info_by_title: dict[int, dict[str, Any]],
+    selection: list[int] | None,
+) -> None:
+    """
+    Look the film up again now that the scan has given its length.
+
+    The lookup made as the job started had only the disc label, and a label
+    like "DESCENDANTS" fits ten films. The length settles most of those, and
+    the scan reports it half a minute into the job -- it used to go unused
+    until the whole disc had been ripped. Only when the length does not settle
+    it is a person called over, while the disc is still ripping.
+
+    Best effort, like the first lookup: nothing here may stop the rip.
+    """
+    try:
+        job = get_job(conn, job_id) or {}
+        if str(job.get("media_type") or "tv") != "movie" or str(job.get("movie_mode") or "single") != "single":
+            return
+        settled = conn.execute(
+            """
+            SELECT 1 FROM job_selected_media WHERE job_id = ?
+            UNION ALL
+            SELECT 1 FROM job_logs WHERE job_id = ? AND message LIKE ?
+            LIMIT 1
+            """,
+            (job_id, job_id, FILM_CHOICE_OFFERED + "%"),
+        ).fetchone()
+        if settled:
+            return
+        looked = conn.execute("SELECT 1 FROM tmdb_candidates WHERE job_id = ? LIMIT 1", (job_id,)).fetchone()
+        if not looked:
+            # The first lookup could not reach TMDB; the identify stage will.
+            return
+        minutes = _scanned_feature_minutes(disc_info_by_title, selection)
+        unsure = True
+        if minutes:
+            try:
+                unsure = bool(
+                    identify_job_with_tmdb(conn, cfg, job_id, runtime_minutes=minutes, before_rip=True).get(
+                        "needs_review"
+                    )
+                )
+            except (TmdbError, OSError):
+                unsure = True
+        if not unsure:
+            return
+        append_job_log(
+            conn,
+            job_id,
+            "INFO",
+            f"{FILM_CHOICE_OFFERED}"
+            + (f" with its length ({minutes:.0f} min) known" if minutes else "")
+            + ". It can be chosen now, while the disc rips; the rip does not wait for it.",
+            None,
+            None,
+        )
+        conn.commit()
+        send_notification(
+            cfg,
+            EVENT_NEEDS_ATTENTION,
+            "Auto-Ripper needs you",
+            f"{job.get('disc_label') or 'Disc'}: confirm which movie this is. It is ripping meanwhile.",
+            job=job,
+        )
+    except Exception:  # noqa: BLE001 - deliberately swallowing
+        log.exception("could not look the film up after the scan", extra={"job_id": job_id})
+
+
+def _scanned_feature_minutes(
+    disc_info_by_title: dict[int, dict[str, Any]],
+    selection: list[int] | None,
+) -> float | None:
+    """
+    The length of the film, when the scan leaves no doubt which title it is.
+
+    Only a rip of exactly one title says so. Several titles are several cuts,
+    a double feature or a rip of everything, and the length of any one of them
+    is not the length of "the film".
+    """
+    if not selection or len(selection) != 1:
+        return None
+    for candidate in build_title_candidates(disc_info_by_title or {}):
+        if candidate.title_id == selection[0] and candidate.duration_seconds > 0:
+            return candidate.duration_seconds / 60.0
+    return None
+
+
 class TitleChoiceNeeded(Exception):
     """The disc holds several cuts of the movie; the job waits for a pick."""
 
@@ -737,7 +1757,7 @@ def _resolve_version_choice(
         return None
     versions = feature_versions(candidates)
     if len(versions) < 2:
-        return None
+        return _short_film_by_runtime(conn, cfg, job, candidates, disc_info_by_title)
 
     job_id = str(job["id"])
     row = conn.execute("SELECT * FROM job_title_choice WHERE job_id = ?", (job_id,)).fetchone()
@@ -762,7 +1782,7 @@ def _resolve_version_choice(
         conn.commit()
         return [picked.title_id], ({picked.title_id: twins} if twins else {})
 
-    suggested = _suggest_version(conn, cfg, versions, disc_info_by_title)
+    suggested = _suggest_version(conn, cfg, versions, disc_info_by_title, job=job)
     conn.execute(
         """
         INSERT INTO job_title_choice (job_id, suggested_title_id, suggested_runtime_minutes, updated_at)
@@ -790,6 +1810,78 @@ def _resolve_version_choice(
     clear_progress(conn, job_id)
     set_awaiting_review(conn, job_id, True)
     raise TitleChoiceNeeded(f"Choose which version of the movie to rip ({lengths}).")
+
+
+# A short film's title must be this close to TMDB's runtime, and every other
+# title this much further from it, before runtime overrules longest-wins.
+SHORT_FILM_TOLERANCE_MINUTES = 3.0
+SHORT_FILM_MARGIN_MINUTES = 1.5
+
+
+def _short_film_by_runtime(
+    conn,
+    cfg: AppConfig,
+    job: dict[str, Any],
+    candidates,
+    disc_info_by_title: dict[int, dict[str, Any]],
+) -> tuple[list[int], dict[int, list[int]]] | None:
+    """
+    The title to rip when the film is a short and a longer title sits beside it.
+
+    Mickey's Christmas Carol runs 26 minutes; its Blu-ray also has a 29-minute
+    title that plays four bonus cartoons back to back. Nothing on the disc is
+    long enough to count as a cut of a feature, so nothing asked, and
+    longest-wins ripped the cartoons under the film's name.
+
+    This never pauses the job. Runtime decides only when TMDB's figure lands
+    on one title and clearly misses the rest; otherwise None, and the longest
+    title is ripped as before.
+    """
+    longest = max((c.duration_seconds for c in candidates), default=0.0)
+    if longest <= 0 or longest >= MIN_FEATURE_VERSION_MINUTES * 60.0:
+        return None
+    versions = feature_versions(candidates, min_minutes=0.0)
+    if len(versions) < 2:
+        return None
+    try:
+        suggested = _suggest_version(
+            conn, cfg, versions, disc_info_by_title, job=job, tolerance_minutes=SHORT_FILM_TOLERANCE_MINUTES
+        )
+    except Exception:  # noqa: BLE001 - a lookup must never fail the rip
+        return None
+    if not suggested:
+        return None
+    title_id, runtime = suggested
+    picked = next(v for v in versions if v.title_id == title_id)
+    if picked is versions[0]:
+        return None
+    miss = abs(picked.duration_minutes - runtime)
+    if any(
+        abs(v.duration_minutes - runtime) - miss < SHORT_FILM_MARGIN_MINUTES
+        for v in versions
+        if v is not picked
+    ):
+        return None
+
+    twins = [
+        c.title_id
+        for c in sorted(candidates, key=lambda c: (c.is_full_screen, -c.size_bytes, c.title_id))
+        if c.title_id != picked.title_id and abs(c.duration_seconds - picked.duration_seconds) <= 5
+    ]
+    append_job_log(
+        conn=conn,
+        job_id=str(job["id"]),
+        level="INFO",
+        message=(
+            f"Title selection: title {picked.title_id} ({_format_length(picked.duration_seconds)}) matches "
+            f"TMDB's {runtime:.0f}-minute runtime for the film; ripping it instead of the longest title, "
+            f"title {versions[0].title_id} ({_format_length(versions[0].duration_seconds)})."
+        ),
+        from_status=None,
+        to_status=None,
+    )
+    conn.commit()
+    return [picked.title_id], ({picked.title_id: twins} if twins else {})
 
 
 def _recovered_rip_is_the_chosen_version(conn, job_id: str, titles, disc_info_by_title) -> bool:
@@ -828,18 +1920,37 @@ def _match_chosen_version(row, versions, disc_info_by_title: dict[int, dict[str,
     return None
 
 
-def _suggest_version(conn, cfg: AppConfig, versions, disc_info_by_title) -> tuple[int, float] | None:
-    """The cut whose length matches TMDB's runtime for the film, if one does."""
-    queries: list[str] = []
-    for version in versions:
-        name = str((disc_info_by_title.get(version.title_id, {}).get("fields") or {}).get("2") or "")
-        if name and name not in queries:
-            queries.append(name)
-    runtime = lookup_movie_runtime_minutes(conn, cfg, queries) if queries else None
+def _suggest_version(
+    conn,
+    cfg: AppConfig,
+    versions,
+    disc_info_by_title,
+    *,
+    job: dict[str, Any] | None = None,
+    tolerance_minutes: float = SUGGESTION_TOLERANCE_MINUTES,
+) -> tuple[int, float] | None:
+    """
+    The cut whose length matches TMDB's runtime for the film, if one does.
+
+    The film the job is already identified as comes first. Failing that, the
+    names on the disc are searched, then the disc label: the names often carry
+    an edition ("Bambi Signature Collection") that TMDB has no film under.
+    """
+    runtime = job_movie_runtime_minutes(conn, cfg, str(job["id"])) if job and job.get("id") else None
+    if not runtime:
+        queries: list[str] = []
+        for version in versions:
+            name = str((disc_info_by_title.get(version.title_id, {}).get("fields") or {}).get("2") or "")
+            if name and name not in queries:
+                queries.append(name)
+        label = str((job or {}).get("disc_label") or "")
+        if label and label not in queries:
+            queries.append(label)
+        runtime = lookup_movie_runtime_minutes(conn, cfg, queries) if queries else None
     if not runtime:
         return None
     best = min(versions, key=lambda v: abs(v.duration_minutes - runtime))
-    if abs(best.duration_minutes - runtime) > SUGGESTION_TOLERANCE_MINUTES:
+    if abs(best.duration_minutes - runtime) > tolerance_minutes:
         return None
     return best.title_id, runtime
 
@@ -924,6 +2035,9 @@ def _saved_disc_info(cfg: AppConfig, job_id: str) -> dict[int, dict[str, Any]]:
 # "Failed to open disc". The same disc opens fine a minute later, which used to
 # mean the job sat in error until someone noticed and pressed Resume.
 DISC_OPEN_ATTEMPTS = 3
+# With rescue imaging standing by, a second failed scan is reason enough to
+# switch: each one can take minutes, and the image is the better bet.
+DISC_OPEN_ATTEMPTS_BEFORE_RESCUE = 2
 DISC_OPEN_RETRY_DELAY_SECONDS = 30.0
 
 
@@ -957,14 +2071,21 @@ def _wait_for_drive(conn, job_id: str, seconds: float) -> None:
         time.sleep(min(1.0, remaining))
 
 
-def _log_open_retry(conn, job_id: str, what: str, attempt: int) -> None:
+def _scan_attempts(cfg: AppConfig, source_spec: str) -> int:
+    """How many times to try scanning before giving up on this source."""
+    if cfg.rescue_mode == "auto" and not source_spec.lower().startswith("iso:"):
+        return DISC_OPEN_ATTEMPTS_BEFORE_RESCUE
+    return DISC_OPEN_ATTEMPTS
+
+
+def _log_open_retry(conn, job_id: str, what: str, attempt: int, attempts: int) -> None:
     append_job_log(
         conn=conn,
         job_id=job_id,
         level="WARNING",
         message=(
             f"MakeMKV could not open the disc for the {what} (attempt {attempt} of "
-            f"{DISC_OPEN_ATTEMPTS}); waiting {DISC_OPEN_RETRY_DELAY_SECONDS:.0f}s for the "
+            f"{attempts}); waiting {DISC_OPEN_RETRY_DELAY_SECONDS:.0f}s for the "
             "drive to settle, then trying again."
         ),
         from_status=None,
@@ -984,7 +2105,8 @@ def _scan_disc_with_retries(
     retried. A scan that opened the disc and found nothing is an answer, not a
     failure, and is returned at once.
     """
-    for attempt in range(1, DISC_OPEN_ATTEMPTS + 1):
+    attempts = _scan_attempts(cfg, source_spec)
+    for attempt in range(1, attempts + 1):
         text, by_title = _read_makemkv_disc_info(
             makemkv_path=cfg.makemkv_path,
             source_spec=source_spec,
@@ -992,9 +2114,9 @@ def _scan_disc_with_retries(
             min_title_seconds=cfg.rip_min_title_seconds,
         )
         opened = bool(text) and not _could_not_open_disc(text)
-        if by_title or opened or attempt == DISC_OPEN_ATTEMPTS or _needs_registration(text):
+        if by_title or opened or attempt == attempts or _needs_registration(text):
             return text, by_title
-        _log_open_retry(conn, job_id, "disc scan", attempt)
+        _log_open_retry(conn, job_id, "disc scan", attempt, attempts)
         _wait_for_drive(conn, job_id, DISC_OPEN_RETRY_DELAY_SECONDS)
     return "", {}
 
@@ -1060,7 +2182,14 @@ def _disc_presence(optical_drive: str | None, disc: dict[str, Any] | None) -> st
 
 
 def _wait_for_disc(
-    conn, job_id: str, optical_drive: str | None, disc: dict[str, Any] | None, delay_seconds: float
+    conn,
+    job_id: str,
+    optical_drive: str | None,
+    disc: dict[str, Any] | None,
+    delay_seconds: float,
+    *,
+    give_up_seconds: float | None = None,
+    never_seen: bool = False,
 ) -> None:
     """
     Sit out the back-off, then return once the drive shows the same disc.
@@ -1072,7 +2201,8 @@ def _wait_for_disc(
     """
     started = time.monotonic()
     retry_at = started + delay_seconds
-    give_up_at = retry_at + DRIVE_WAIT_FOR_DISC_SECONDS
+    patience = DRIVE_WAIT_FOR_DISC_SECONDS if give_up_seconds is None else give_up_seconds
+    give_up_at = retry_at + patience
     next_poll = started
     presence = "unknown"
     where = optical_drive or "the drive"
@@ -1087,7 +2217,9 @@ def _wait_for_disc(
                     f"The drive lost the disc partway through the rip, and a different disc is now in "
                     f"{where}, so the rip was not retried. Put the original disc back and press Resume."
                 )
-            if now < retry_at:
+            if never_seen:
+                detail = f"{where} is not showing a disc; waiting a few minutes for it to appear"
+            elif now < retry_at:
                 detail = f"The drive lost the disc; trying again in {max(1, round((retry_at - now) / 60))} min"
             else:
                 detail = f"Waiting for {where} to show the disc again"
@@ -1103,9 +2235,15 @@ def _wait_for_disc(
         if now >= retry_at and presence in ("same", "unknown"):
             return
         if now >= give_up_at:
+            if never_seen:
+                raise RipError(
+                    f"{where} is not showing a disc: MakeMKV could not open it and Windows reports the drive "
+                    f"empty, {round(patience / 60)} minutes on. The disc has usually not seated or spun up. "
+                    "Take it out, put it back in, and press Resume."
+                )
             raise RipError(
                 f"The drive lost the disc partway through the rip and {where} has not shown it again for "
-                f"{round(DRIVE_WAIT_FOR_DISC_SECONDS / 60)} minutes. Check the drive's cable and power, "
+                f"{round(patience / 60)} minutes. Check the drive's cable and power, "
                 "reseat the disc, and press Resume."
             )
         time.sleep(min(1.0, DRIVE_POLL_SECONDS))
@@ -1136,10 +2274,15 @@ def _rip_with_retries(
 
     Anything else that failed partway is started over `auto_retries` times.
 
+    A retry redoes only the title that was interrupted. Titles that finished
+    are on the ledger (`_finished_title_files`) and stay where they are.
+
     Not retried: a stalled rip (the same unreadable spot will stall it again),
     and failures no second attempt can fix, such as an expired key.
     """
     disc = _disc_identity(optical_drive)
+    log_path = kwargs.get("log_path")
+    log_dir = Path(log_path).parent if log_path else None
     drive_failures = 0
     other_failures = 0
     while True:
@@ -1149,10 +2292,11 @@ def _rip_with_retries(
         if exit_code == 0:
             return log_text, exit_code
 
+        finished = _finished_file_names(log_dir, output_dir)
         could_not_open = (
             _could_not_open_disc(log_text)
             and not _needs_registration(log_text)
-            and not any(output_dir.glob("*.mkv"))
+            and not any(path.name not in finished for path in output_dir.glob("*.mkv"))
         )
         if could_not_open or _drive_lost_the_disc(log_text):
             if drive_failures >= drive_retries:
@@ -1167,13 +2311,14 @@ def _rip_with_retries(
                     ("The drive could not open the disc" if could_not_open else "The drive lost the disc partway through the rip")
                     + f"; trying again in {max(1, round(delay / 60))} min "
                     f"(drive retry {drive_failures} of {drive_retries}). "
-                    "The rip starts over, and waits as long as the same disc is in the drive."
+                    "Titles that finished are kept and the interrupted one starts over; "
+                    "the job waits as long as the same disc is in the drive."
                 ),
                 from_status=None,
                 to_status=None,
             )
             conn.commit()
-            _clear_stale_rip_output(output_dir)
+            _clear_stale_rip_output(output_dir, keep=finished)
             _wait_for_disc(conn, job_id, optical_drive, disc, delay)
             continue
 
@@ -1197,7 +2342,7 @@ def _rip_with_retries(
             to_status=None,
         )
         conn.commit()
-        _clear_stale_rip_output(output_dir)
+        _clear_stale_rip_output(output_dir, keep=finished)
         _wait_for_drive(conn, job_id, DISC_OPEN_RETRY_DELAY_SECONDS)
 
 
@@ -1207,7 +2352,14 @@ DISC_SCAN_RECORD = "disc_scan.json"
 
 
 def _disc_info_for_rip(
-    conn, cfg: AppConfig, job_id: str, source_spec: str, optical_drive: str | None, log_dir: Path
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    source_spec: str,
+    optical_drive: str | None,
+    log_dir: Path,
+    *,
+    from_image: bool = False,
 ) -> dict[int, dict[str, Any]] | None:
     """
     What the disc holds, by title. None means the scan was deliberately skipped.
@@ -1219,6 +2371,11 @@ def _disc_info_for_rip(
     anything, and reused where it has already been given.
     """
     job = get_job(conn, job_id) or {}
+    if from_image:
+        # Title numbers must come from the image being ripped, not from what
+        # a struggling drive managed to report earlier.
+        _forget_disc_scan(log_dir)
+        return _scan_rescue_image(conn, cfg, job_id, source_spec, log_dir)
     if _separate_scan_is_wasted(job, optical_drive):
         append_job_log(
             conn=conn,
@@ -1282,12 +2439,56 @@ def _disc_info_for_rip(
             conn=conn,
             job_id=job_id,
             level="WARNING",
-            message="Disc-info scan unavailable/timed out; continuing with rip.",
+            message=(
+                "Disc-info scan unavailable/timed out."
+                if cfg.rescue_mode == "auto"
+                else "Disc-info scan unavailable/timed out; continuing with rip."
+            ),
             from_status=None,
             to_status=None,
         )
     conn.commit()
     return disc_info_by_title
+
+
+def _scan_rescue_image(
+    conn, cfg: AppConfig, job_id: str, source_spec: str, log_dir: Path
+) -> dict[int, dict[str, Any]]:
+    append_job_log(
+        conn=conn,
+        job_id=job_id,
+        level="INFO",
+        message="Starting MakeMKV disc-info scan of the disc image.",
+        from_status=None,
+        to_status=None,
+    )
+    conn.commit()
+    _write_rescue_progress(conn, job_id, {"phase": "MakeMKV is scanning the image"})
+    text, by_title = _read_makemkv_disc_info(
+        makemkv_path=cfg.makemkv_path,
+        source_spec=source_spec,
+        timeout_seconds=_disc_scan_timeout_seconds(cfg, None),
+        min_title_seconds=cfg.rip_min_title_seconds,
+    )
+    disc_info_log = log_dir / "makemkv_disc_info.log"
+    if text:
+        disc_info_log.write_text(text, encoding="utf-8")
+    if not text or _could_not_open_disc(text) or not by_title:
+        raise RipError(
+            "MakeMKV could not read the disc image. Sectors it needs to find the titles were probably "
+            "among those the drive could not read. Press Resume to try those sectors again; the same "
+            f"disc in a different drive continues the same image. See log: {disc_info_log}"
+        )
+    append_job_log(
+        conn=conn,
+        job_id=job_id,
+        level="INFO",
+        message="Disc-info scan completed.",
+        from_status=None,
+        to_status=None,
+    )
+    conn.commit()
+    return by_title
 
 
 def _separate_scan_is_wasted(job: dict[str, Any], optical_drive: str | None) -> bool:
@@ -1385,6 +2586,115 @@ def _disc_scan_timeout_seconds(cfg: AppConfig, optical_drive: str | None) -> int
     return int(min(cfg.rip_timeout_seconds, cfg.disc_scan_timeout_seconds))
 
 
+# ---- titles that finished: kept across retries, never ripped twice
+
+FINISHED_TITLES_RECORD = "finished_titles.json"
+
+
+def _read_finished_record(log_dir: Path | None) -> dict[str, Any]:
+    if log_dir is None:
+        return {}
+    try:
+        record = json.loads((log_dir / FINISHED_TITLES_RECORD).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(record, dict) or not isinstance(record.get("titles"), dict):
+        return {}
+    return record
+
+
+def _write_finished_record(log_dir: Path, record: dict[str, Any]) -> None:
+    try:
+        (log_dir / FINISHED_TITLES_RECORD).write_text(json.dumps(record), encoding="utf-8")
+    except OSError:
+        # Without the ledger a retry rips everything again, as it always did.
+        log.warning("could not write the finished-titles record", extra={"path": str(log_dir)})
+
+
+def _finished_title_files(log_dir: Path | None, output_dir: Path) -> dict[str, list[str]]:
+    """
+    Titles an earlier attempt ripped completely, as selector -> file names.
+
+    MakeMKV cannot resume a title, but a multi-title rip is one MakeMKV run per
+    title, and a run that ended cleanly left a whole file. Every retry used to
+    delete those too: a double feature on a drive that kept dropping out had to
+    get both films through in one unbroken 40 GB pass, and five attempts that
+    each read gigabytes cleanly produced nothing.
+
+    A title counts only while every file it produced is still there at the
+    size it had when MakeMKV finished it.
+    """
+    finished: dict[str, list[str]] = {}
+    for selector, files in _read_finished_record(log_dir).get("titles", {}).items():
+        if not isinstance(files, list) or not files:
+            continue
+        names: list[str] = []
+        for entry in files:
+            try:
+                path = output_dir / str(entry["name"])
+                if path.stat().st_size != int(entry["size"]):
+                    break
+            except (OSError, KeyError, TypeError, ValueError):
+                break
+            names.append(path.name)
+        else:
+            finished[str(selector)] = names
+    return finished
+
+
+def _finished_file_names(log_dir: Path | None, output_dir: Path) -> set[str]:
+    return {name for names in _finished_title_files(log_dir, output_dir).values() for name in names}
+
+
+def _begin_finished_titles(
+    log_dir: Path, output_dir: Path, disc: dict[str, Any] | None, min_title_seconds: int
+) -> set[str]:
+    """
+    Open the ledger for this run; return the file names worth keeping.
+
+    Finished titles carry over from an earlier run only when it is provably the
+    same disc (volume serial and label) under the same --minlength, since title
+    numbers mean nothing otherwise. Anything less starts the ledger empty.
+    """
+    header = {"disc": disc, "min_title_seconds": int(min_title_seconds)}
+    record = _read_finished_record(log_dir)
+    same_disc = bool(disc) and all(record.get(key) == value for key, value in header.items())
+    titles = (
+        {selector: record["titles"][selector] for selector in _finished_title_files(log_dir, output_dir)}
+        if same_disc
+        else {}
+    )
+    _write_finished_record(log_dir, dict(header, titles=titles))
+    return {str(entry["name"]) for files in titles.values() for entry in files}
+
+
+def _record_finished_title(log_dir: Path, output_dir: Path, selector: str, names: set[str]) -> None:
+    record = _read_finished_record(log_dir) or {"disc": None, "min_title_seconds": None, "titles": {}}
+    files = []
+    for name in sorted(names):
+        try:
+            files.append({"name": name, "size": (output_dir / name).stat().st_size})
+        except OSError:
+            return
+    record["titles"][selector] = files
+    _write_finished_record(log_dir, record)
+
+
+def _forget_unwanted_finished_titles(log_dir: Path, output_dir: Path, selectors: list[str]) -> None:
+    """Drop finished titles this run did not select, files and all."""
+    record = _read_finished_record(log_dir)
+    unwanted = [selector for selector in record.get("titles", {}) if selector not in selectors]
+    if not unwanted:
+        return
+    for selector in unwanted:
+        for entry in record["titles"].pop(selector) or []:
+            try:
+                (output_dir / str(entry["name"])).unlink(missing_ok=True)
+            except (OSError, KeyError, TypeError):
+                pass
+    _write_finished_record(log_dir, record)
+
+
 def _run_makemkv_rip_streaming(
     conn,
     job_id: str,
@@ -1411,10 +2721,37 @@ def _run_makemkv_rip_streaming(
     start = time.monotonic()
     exit_code = 0
 
+    # The whole-disc pass has no per-title runs to keep.
+    log_dir = log_path.parent
+    if title_ids:
+        _forget_unwanted_finished_titles(log_dir, output_dir, selectors)
+        finished = _finished_title_files(log_dir, output_dir)
+    else:
+        finished = {}
+
     _archive_attempt_log(log_path)
     with open(log_path, "w", encoding="utf-8") as lf:
         for index, selector in enumerate(selectors, start=1):
             _ensure_job_still_ripping(conn, job_id)
+            if selector in finished:
+                lf.write(
+                    f"NOTE: title {selector} was ripped by an earlier attempt "
+                    f"({', '.join(finished[selector])}); kept, not ripped again.\n\n"
+                )
+                lf.flush()
+                append_job_log(
+                    conn=conn,
+                    job_id=job_id,
+                    level="INFO",
+                    message=(
+                        f"Title {selector} ({index} of {len(selectors)}) finished ripping on an earlier "
+                        "attempt; keeping it."
+                    ),
+                    from_status=None,
+                    to_status=None,
+                )
+                conn.commit()
+                continue
             cmd = [
                 str(makemkv),
                 "-r",
@@ -1430,6 +2767,8 @@ def _run_makemkv_rip_streaming(
             lf.flush()
 
             before = {path.name for path in output_dir.glob("*.mkv")}
+            lf.flush()
+            run_starts_at = lf.tell()
             exit_code = _stream_one_makemkv_rip(
                 conn=conn,
                 job_id=job_id,
@@ -1444,6 +2783,18 @@ def _run_makemkv_rip_streaming(
             )
             lf.write(f"\nEXIT_CODE: {exit_code}\n")
             lf.flush()
+
+            # ...and exits 0 when it saved some titles and failed the rest.
+            # Brother Bear, ripped whole because the scan could not open the
+            # disc: three ten-minute extras saved, then the drive dropped out
+            # in the film. "3 titles saved, 6 failed", exit code 0, and the
+            # job went on to identify a film it did not have.
+            if exit_code == 0 and _new_outputs(output_dir, before):
+                lost = _failed_titles_that_matter(_read_log_from(log_path, run_starts_at))
+                if lost:
+                    lf.write(f"\n{PARTIAL_SAVE_NOTE} {lost}; treating as a failure.\n")
+                    lf.flush()
+                    exit_code = MAKEMKV_SAVED_SOME
 
             # MakeMKV exits 0 even when it saved nothing at all: an unreadable
             # disc produces "0 titles saved, 1 failed" and a clean exit code.
@@ -1475,6 +2826,8 @@ def _run_makemkv_rip_streaming(
                 )
             if exit_code != 0:
                 break
+            if title_ids:
+                _record_finished_title(log_dir, output_dir, selector, _new_outputs(output_dir, before))
 
     log_text = ""
     try:
@@ -1490,6 +2843,67 @@ def _run_makemkv_rip_streaming(
 MAKEMKV_SAVED_NOTHING = -2
 # ...nor for "we stopped it because it was going nowhere".
 MAKEMKV_STALLED = -3
+# ...nor for "I saved some titles and failed others that may be the content".
+MAKEMKV_SAVED_SOME = -4
+# Written to the MakeMKV log when a partly saved rip is refused. The failure
+# message and rip recovery both recognise it.
+PARTIAL_SAVE_NOTE = "NOTE: exited 0 but failed to save"
+# A failed title shorter than this share of the longest saved one is an extra,
+# and losing it does not fail the rip. Episodes and features are not that
+# much shorter than each other.
+FAILED_EXTRA_SHARE = 0.5
+
+
+def _read_log_from(log_path: Path, offset: int) -> str:
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+            handle.seek(offset)
+            return handle.read()
+    except (OSError, ValueError):
+        return ""
+
+
+def _failed_titles_that_matter(run_text: str) -> str | None:
+    """
+    What one MakeMKV run failed to save, when that could be the content.
+
+    None when every title was saved, or when all the failures are clearly
+    extras: each under half the length of the longest title that did save. A
+    scratched trailer should not cost a disc whose film ripped.
+
+    Lengths come from MakeMKV's "Title #N was added" lines, which it writes
+    in the order it numbers the output files. If a failed title's length
+    cannot be found that way, it is assumed to matter.
+    """
+    summary = re.findall(r'^MSG:5004,\d+,\d+,"(\d+) titles saved, (\d+) failed"', run_text, flags=re.MULTILINE)
+    if not summary or int(summary[-1][1]) == 0:
+        return None
+    saved_count, failed_count = int(summary[-1][0]), int(summary[-1][1])
+
+    lengths: list[float] = []
+    seen: set[str] = set()
+    for label, hours, minutes, seconds in re.findall(
+        r'^MSG:3028,\d+,\d+,"Title #(\S+) was added \(\d+ cell\(s\), (\d+):(\d\d):(\d\d)\)',
+        run_text,
+        flags=re.MULTILINE,
+    ):
+        if label not in seen:
+            seen.add(label)
+            lengths.append(int(hours) * 3600 + int(minutes) * 60 + int(seconds))
+    failed = sorted(
+        {int(n) for n in re.findall(r'^MSG:5003,\d+,\d+,"Failed to save title (\d+) to file', run_text, flags=re.MULTILINE)}
+    )
+    plainly = f"{failed_count} of {saved_count + failed_count} title(s)"
+    if not failed or not lengths or max(failed) >= len(lengths):
+        return plainly
+
+    failed_set = set(failed)
+    longest_saved = max((length for i, length in enumerate(lengths) if i not in failed_set), default=0.0)
+    longest_failed_index = max(failed, key=lambda i: lengths[i])
+    longest_failed = lengths[longest_failed_index]
+    if longest_saved > 0 and longest_failed < longest_saved * FAILED_EXTRA_SHARE:
+        return None
+    return f"{plainly}, among them title {longest_failed_index} ({_format_length(longest_failed)})"
 # Written to the MakeMKV log when the watchdog stops a rip. The failure
 # message and the retry logic both recognise a stall by it.
 STALL_NOTE = "NOTE: no progress for"
@@ -1921,6 +3335,14 @@ def _describe_makemkv_failure(log_text: str, log_path: Path) -> str:
             f"in how well they read worn media. See log: {log_path}"
         )
 
+    partial = re.search(re.escape(PARTIAL_SAVE_NOTE.lower()) + r" ([^;\n]+);", lowered)
+    if partial:
+        return (
+            f"MakeMKV saved only part of the disc: it failed to save {partial.group(1)}. "
+            "The titles it did save are not the whole content, so the rip was not accepted. "
+            f"Clean the disc and retry; if it keeps failing, try another drive. See log: {log_path}"
+        )
+
     if "titles saved" in lowered and "0 titles saved" in lowered:
         return (
             "MakeMKV finished without saving anything. The disc may be damaged, "
@@ -2154,7 +3576,9 @@ def _build_makemkv_source_spec(optical_drive: str | None, disc_index: int) -> st
     return f"disc:{disc_index}"
 
 
-def _ensure_drive_available(conn, job_id: str, optical_drive: str | None) -> None:
+def _ensure_drive_available(
+    conn, job_id: str, optical_drive: str | None, *, need_media: bool = True
+) -> None:
     """
     Refuse to start a rip that cannot possibly work.
 
@@ -2178,6 +3602,8 @@ def _ensure_drive_available(conn, job_id: str, optical_drive: str | None) -> Non
     ).fetchone()
     if conflict:
         raise RipError(f"Optical drive {normalized} is already being used by job {conflict['id']}.")
+    if not need_media:
+        return
 
     drives = discover_optical_drives()
     if not drives:
@@ -2209,12 +3635,13 @@ def _no_disc_message(normalized: str, drives: list[dict[str, Any]]) -> str:
     )
 
 
-def _clear_stale_rip_output(rip_output_dir: Path) -> int:
+def _clear_stale_rip_output(rip_output_dir: Path, keep: set[str] | frozenset[str] = frozenset()) -> int:
+    """Remove what a failed attempt left, except the files named in `keep`."""
     removed = 0
     if not rip_output_dir.exists():
         return removed
     for path in rip_output_dir.iterdir():
-        if not path.is_file():
+        if not path.is_file() or path.name in keep:
             continue
         try:
             path.unlink()

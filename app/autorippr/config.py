@@ -29,6 +29,7 @@ VALID_LIBRARY_TYPES = {"tv", "movies", "both"}
 VALID_ORDER_MODES = {"aired", "dvd", "absolute"}
 VALID_COLLISION_POLICIES = {"skip", "overwrite"}
 VALID_TITLE_SELECTION_MODES = {"auto", "all"}
+VALID_RESCUE_MODES = {"off", "auto", "always"}
 
 
 class ConfigError(ValueError):
@@ -143,6 +144,23 @@ class AppConfig:
     # up to half an hour. 0 retries turns it off.
     rip_drive_retries: int = 8
     rip_drive_retry_minutes: int = 2
+    # Rescue imaging (rescue.py): copy the disc to an image file sector by
+    # sector, resumably, and have MakeMKV rip the image. "off" never does;
+    # "auto" turns to it once a rip from the drive has failed in a way that
+    # looks like the drive or the disc; "always" images every disc first.
+    # DVDs only: an image of a Blu-ray has not been shown to open.
+    rescue_mode: str = "off"
+    # Extra passes over sectors that would not read, after the first attempt
+    # at each. Every pass over a bad sector costs seconds, so this trades time
+    # for the chance that a marginal sector reads on a later try.
+    rescue_retry_passes: int = 2
+    # How long one attempt may spend on the parts of a disc that would not
+    # read first time: going back over them, narrowing them down to sectors,
+    # retrying. A spot that makes the drive drop the disc costs half a minute
+    # per sector, so this is what keeps a few megabytes of damage from taking
+    # days. When it runs out the image is ripped if 99% of the disc is in it;
+    # Resume spends the same again on what is left. 0 means no limit.
+    rescue_settle_minutes: int = 30
     # POST a small JSON document here when a job needs a person, fails, or
     # finishes. Empty means no notifications. The URL is a secret: see
     # notify.py.
@@ -205,6 +223,12 @@ def load_config(config_path: str) -> AppConfig:
             "Invalid rip_title_selection. Expected one of: auto, all."
         )
 
+    rescue_mode = str(merged.get("rescue_mode", "off")).strip().lower()
+    if rescue_mode not in VALID_RESCUE_MODES:
+        raise ConfigError(
+            "Invalid rescue_mode. Expected one of: off, auto, always."
+        )
+
     staging_root = str(merged["staging_root"]).strip()
     db_path = str(merged.get("db_path") or Path(staging_root) / "autorippr.db")
     log_path = str(merged.get("log_path") or Path(staging_root) / "autorippr.log")
@@ -238,6 +262,9 @@ def load_config(config_path: str) -> AppConfig:
         rip_auto_retries=_as_int(merged.get("rip_auto_retries", 1), 1),
         rip_drive_retries=_as_int(merged.get("rip_drive_retries", 8), 8),
         rip_drive_retry_minutes=_as_int(merged.get("rip_drive_retry_minutes", 2), 2, minimum=1),
+        rescue_mode=rescue_mode,
+        rescue_retry_passes=_as_int(merged.get("rescue_retry_passes", 2), 2),
+        rescue_settle_minutes=_as_int(merged.get("rescue_settle_minutes", 30), 30),
         notify_webhook_url=str(merged.get("notify_webhook_url") or "").strip(),
     )
 

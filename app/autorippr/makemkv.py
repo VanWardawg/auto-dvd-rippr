@@ -14,6 +14,7 @@ MakeMKV robot output is CSV after a `PREFIX:` marker, with quoted strings:
 """
 
 import csv
+import re
 from dataclasses import dataclass, field
 from io import StringIO
 from typing import Any, Iterable
@@ -314,7 +315,11 @@ def _select_movie_titles(candidates: list[TitleCandidate], *, movie_mode: str) -
 DISTINCT_VERSION_SECONDS = 120.0
 
 
-def feature_versions(candidates: list[TitleCandidate]) -> list[TitleCandidate]:
+def feature_versions(
+    candidates: list[TitleCandidate],
+    *,
+    min_minutes: float | None = None,
+) -> list[TitleCandidate]:
     """
     The distinct full-length versions of a movie on the disc, longest first.
 
@@ -324,12 +329,15 @@ def feature_versions(candidates: list[TitleCandidate]) -> list[TitleCandidate]:
     splices featurettes into the film -- and only a person can say which one
     belongs in the library. Longest-wins picked the 167-minute Maximum Movie
     Mode cut of Deathly Hallows Part 2 over the 130-minute film.
+
+    min_minutes lowers the 45-minute floor, for a disc whose film is a short.
     """
     timed = [c for c in candidates if c.duration_seconds > 0]
     if not timed:
         return []
     longest = max(c.duration_seconds for c in timed)
-    floor = max(longest * 0.60, MIN_FEATURE_VERSION_MINUTES * 60.0)
+    shortest_feature = MIN_FEATURE_VERSION_MINUTES if min_minutes is None else min_minutes
+    floor = max(longest * 0.60, shortest_feature * 60.0)
     features = sorted(
         (c for c in timed if c.duration_seconds >= floor),
         key=lambda c: (-c.duration_seconds, -c.size_bytes, c.title_id),
@@ -584,3 +592,20 @@ def format_titles(candidates: Iterable[TitleCandidate]) -> str:
     return ", ".join(
         f"#{c.title_id} {c.duration_minutes:.0f}min" for c in candidates
     )
+
+
+# MakeMKV names the kind of disc in its scan as a message code, which does not
+# change with the language its interface is set to.
+_DISC_KIND_CODES = {6206: "dvd", 6209: "bluray"}
+_DISC_KIND_PATTERN = re.compile(r"^CINFO:1,(\d+),", re.MULTILINE)
+
+
+def disc_kind_from_info(info_output: str) -> str | None:
+    """
+    "dvd" or "bluray" from a disc scan's robot output, or None if it does not
+    say (a failed scan, or a kind of disc not met yet).
+    """
+    match = _DISC_KIND_PATTERN.search(info_output or "")
+    if not match:
+        return None
+    return _DISC_KIND_CODES.get(int(match.group(1)))

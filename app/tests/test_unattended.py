@@ -194,8 +194,10 @@ class EarlyIdentifyTests(_DbCase):
             pipeline._identify_movie_early(self.conn, self.cfg, job_id)
         return ident.call_count, send.call_count
 
-    def test_an_unplaceable_movie_is_asked_about_as_the_rip_starts(self) -> None:
-        self.assertEqual(self.identify(self.movie(), {"needs_review": True}), (1, 1))
+    def test_an_unplaceable_movie_is_looked_up_as_the_rip_starts(self) -> None:
+        # Looked up, and offered in the UI, but nobody is called over until
+        # the scan has given the film's length: see test_film_identification.
+        self.assertEqual(self.identify(self.movie(), {"needs_review": True}), (1, 0))
 
     def test_a_confident_match_asks_nothing(self) -> None:
         self.assertEqual(self.identify(self.movie(), {"needs_review": False}), (1, 0))

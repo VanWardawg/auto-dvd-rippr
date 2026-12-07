@@ -21,7 +21,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     -- Set when the pipeline stops and hands the job back to a person. Review
     -- state was previously only computable for the selected job, so there was
     -- no way to answer "is anything waiting on me?" without opening each one.
-    awaiting_review INTEGER NOT NULL DEFAULT 0
+    awaiting_review INTEGER NOT NULL DEFAULT 0,
+    -- The year the disc itself was made, read from its files. A film cannot
+    -- be newer than the disc it is on.
+    disc_year INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS job_logs (
@@ -211,7 +214,7 @@ CREATE TABLE IF NOT EXISTS job_progress (
 # writing progress at the same time. Gating on PRAGMA user_version means the
 # DDL runs once per schema change instead. Forget to bump it and your new
 # table will not appear on existing databases.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def open_db(db_path: str) -> sqlite3.Connection:
@@ -271,6 +274,8 @@ def _apply_best_effort_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE jobs ADD COLUMN include_specials INTEGER NOT NULL DEFAULT 0")
     if "awaiting_review" not in columns:
         conn.execute("ALTER TABLE jobs ADD COLUMN awaiting_review INTEGER NOT NULL DEFAULT 0")
+    if "disc_year" not in columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN disc_year INTEGER")
     split_columns = {row["name"] for row in conn.execute("PRAGMA table_info(split_plans)").fetchall()}
     if "mapping_id" not in split_columns:
         conn.execute("ALTER TABLE split_plans ADD COLUMN mapping_id INTEGER")

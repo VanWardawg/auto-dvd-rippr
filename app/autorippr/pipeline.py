@@ -10,7 +10,15 @@ from .joblock import JobAlreadyRunningError, job_run_lock
 from .logger import get_logger
 from .naming import NamingError, finalize_job_outputs
 from .notify import EVENT_FAILED, EVENT_FINISHED, EVENT_NEEDS_ATTENTION, send_notification
-from .rip import RipError, TitleChoiceNeeded, eject_drive, execute_rip_job, recover_completed_rip
+from .rescue import GAPS_RECORD
+from .rip import (
+    RipError,
+    TitleChoiceNeeded,
+    disc_authored_year,
+    eject_drive,
+    execute_rip_job,
+    recover_completed_rip,
+)
 from .splitter import SplitError, execute_splits, plan_splits_for_job
 from .state import InvalidTransitionError, append_job_log, get_job, set_awaiting_review, transition_job
 from .tmdb import TmdbError, identify_job_with_tmdb
@@ -325,8 +333,17 @@ def _notify_outcome(conn, cfg: AppConfig, job_id: str, before: dict[str, Any], r
         status = str(result.get("status") or "")
         if status == "done":
             if str(before.get("status") or "") != "done":
+                gaps = _rip_gaps_summary(cfg, job_id)
+                if gaps:
+                    # Last in the job's activity, where a finished job is looked at.
+                    append_job_log(conn, job_id, "WARNING", f"Finished, but not cleanly. {gaps}", None, None)
+                    conn.commit()
                 send_notification(
-                    cfg, EVENT_FINISHED, "Auto-Ripper: finished", f"{name} is ripped and on the NAS.", job=job
+                    cfg,
+                    EVENT_FINISHED,
+                    "Auto-Ripper: finished with gaps" if gaps else "Auto-Ripper: finished",
+                    f"{name} is ripped and on the NAS." + (f" {gaps}" if gaps else ""),
+                    job=job,
                 )
         elif status == "error":
             _notify_failure(conn, cfg, job_id)
@@ -337,6 +354,15 @@ def _notify_outcome(conn, cfg: AppConfig, job_id: str, before: dict[str, Any], r
             )
     except Exception:  # noqa: BLE001 - deliberately swallowing
         log.exception("could not send outcome notification", extra={"job_id": job_id})
+
+
+def _rip_gaps_summary(cfg: AppConfig, job_id: str) -> str:
+    """What a rip from an imperfect disc image lost, in a sentence, or ""."""
+    try:
+        path = Path(cfg.staging_root) / "jobs" / job_id / "logs" / GAPS_RECORD
+        return str(json.loads(path.read_text(encoding="utf-8")).get("summary") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
 
 
 def _notify_failure(conn, cfg: AppConfig, job_id: str) -> None:
@@ -370,6 +396,12 @@ def _identify_movie_early(conn, cfg: AppConfig, job_id: str) -> None:
     with the ripped runtime to check against, and still has the final say; an
     answer given now is simply there waiting for it. Best effort: no TMDB, no
     early question, and the rip is never held up for it.
+
+    The label is all there is to go on at this point, apart from the year the
+    disc was made, which is noted here while the disc is in the drive. Nobody
+    is called over yet: the disc scan gives the length of the film half a
+    minute later, the rip looks again with it (``confirm_film_after_scan``),
+    and that is where a person is asked for if it is still not settled.
     """
     job = get_job(conn, job_id) or {}
     if str(job.get("media_type") or "tv") != "movie" or str(job.get("movie_mode") or "single") != "single":
@@ -385,8 +417,9 @@ def _identify_movie_early(conn, cfg: AppConfig, job_id: str) -> None:
     ).fetchone()
     if already_looked:
         return
+    _note_disc_year(conn, job_id, job.get("optical_drive"))
     try:
-        ident = identify_job_with_tmdb(conn, cfg, job_id)
+        identify_job_with_tmdb(conn, cfg, job_id, before_rip=True)
     except (TmdbError, OSError) as exc:
         append_job_log(
             conn,
@@ -398,23 +431,17 @@ def _identify_movie_early(conn, cfg: AppConfig, job_id: str) -> None:
         )
         conn.commit()
         return
-    if ident.get("needs_review"):
-        append_job_log(
-            conn,
-            job_id,
-            "INFO",
-            "The film can be chosen now, while the disc rips; the rip does not wait for it.",
-            None,
-            None,
-        )
-        conn.commit()
-        send_notification(
-            cfg,
-            EVENT_NEEDS_ATTENTION,
-            "Auto-Ripper needs you",
-            f"{job.get('disc_label') or 'Disc'}: confirm which movie this is. It is ripping meanwhile.",
-            job=job,
-        )
+
+
+def _note_disc_year(conn, job_id: str, optical_drive) -> None:
+    """Keep the year the disc was made with the job. Best effort."""
+    try:
+        year = disc_authored_year(optical_drive)
+        if year is not None:
+            conn.execute("UPDATE jobs SET disc_year = ? WHERE id = ?", (year, job_id))
+            conn.commit()
+    except Exception:  # noqa: BLE001 - a hint, never a reason to fail the rip
+        log.exception("could not note the disc's year", extra={"job_id": job_id})
 
 
 def _run_pipeline_for_job(conn, cfg: AppConfig, job_id: str, mock_rip: bool = False) -> dict[str, Any]:

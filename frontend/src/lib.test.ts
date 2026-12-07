@@ -266,6 +266,16 @@ describe("config draft coercion", () => {
     expect(saved.rip_stall_timeout_seconds).toBe(1200);
     expect("rip_stall_timeout_minutes" in saved).toBe(false);
   });
+
+  it("leaves rescue imaging off unless the config turns it on", () => {
+    expect(buildConfigDraft({}).rescue_mode).toBe("off");
+    const draft = buildConfigDraft({ rescue_mode: "auto", rescue_retry_passes: 4 });
+    expect(draft.rescue_mode).toBe("auto");
+    const saved = coerceConfigDraft({ ...draft, rescue_retry_passes: "" });
+    expect(saved.rescue_mode).toBe("auto");
+    expect(saved.rescue_retry_passes).toBe(2);
+    expect(saved.rescue_settle_minutes).toBe(30);
+  });
 });
 
 describe("display helpers", () => {

@@ -50,6 +50,155 @@ Branch: `feat/hardening-and-rip-improvements` (not yet merged to `main`)
 The machine works ~48h and waits on a human ~107h. Throughput work should
 target the waiting, not the compute.
 
+## Rescue imaging (2026-12-05, off by default)
+
+`rescue_mode` = off / auto / always. `rescue.py` copies the disc to an image
+sector by sector with a resumable map; `rip.py` then rips `iso:<image>`.
+
+Proven on a real disc: a Brother Bear DVD that MakeMKV could not open from a
+failing drive all evening was imaged whole (8.33 GB, 0 unreadable sectors,
+11 drive dropouts ridden out, 4 runs resumed from the map), MakeMKV opened the
+image, and the job finished to the NAS.
+
+Learned on that disc:
+
+- Windows refuses raw reads of CSS sectors (`0x80030309`) until something has
+  authenticated with the drive. Starting `makemkvcon info` unlocks it within a
+  couple of seconds; every dropout locks it again.
+- MakeMKV will not open an image another process holds open for writing.
+- A 6 MB band dropped the drive on every read. Hence one dropout per spot
+  before stepping over, and `rescue_settle_minutes`.
+
+Second real disc, Brother Bear 2, through the installed app in auto mode: the
+drive failed twice, the disc imaged to 99.97% in 62 min (35 of them on 1.4 MB
+of damage, at 3-6 minutes per failed block read), and the film ripped from the
+image in 22 seconds with MakeMKV working around three stretches about 28 min
+in. What that run changed:
+
+- Auto mode gives the drive two scans, not three, before imaging.
+- No ETA past the first pass ("0.2 s left" stood for 20 minutes). The detail
+  line says how much is being re-read and when the time limit ends, and is
+  recomputed every second because the worker says nothing during a stuck read.
+- A rip that lost something says so: `MSG:4004 ... corrupt or invalid at
+  offset` in the rip log is the unread sectors that fell inside a ripped
+  title. `logs/rip_gaps.json` holds them; the job's last log line and the
+  finished notification repeat it. Minutes are estimated only for a single
+  title that is most of its title set.
+- Such a job keeps its image (`rescue/keep.json`). Automatic reclaim spares
+  it; clearing or deleting the job frees it. The same disc (serial and label)
+  in a later job takes the image over, reads only what is missing, and may
+  replace the earlier job's file on the NAS -- only that job's own output, and
+  only if more sectors were read.
+
+Still open:
+
+- [ ] The keep / take-over / replace path has only run against fakes. Brother
+      Bear 2's own image was deleted by the build that ripped it.
+- [ ] Kept images are 5-8 GB each and nothing expires them.
+- [ ] The UI shows a finished job's gaps only as the last activity line.
+- [ ] Blu-ray. Gated out by size. Unknown whether MakeMKV opens an AACS image
+      without the drive (it needs the volume ID).
+- [ ] The job-level dropout wait (`_run_rescue` -> `_wait_for_disc`) has only
+      run against fakes; the dropouts above went through the CLI command.
+- [ ] Image only the sectors the chosen title uses, instead of the whole disc.
+- [ ] Keep an image with unread sectors after a successful rip, so a second
+      drive can fill them in later. It is deleted today.
+- [ ] Nothing has shown how MakeMKV copes with zeroed sectors inside a film:
+      the one real disc read completely.
+
+## Knowing the film before the rip is over (2026-12-06)
+
+"DESCENDANTS" was flagged "TMDB candidates need manual review" as its rip
+started, on a disc made in June 2015 whose feature runs 112 minutes. The
+lookup at that point had the label and nothing else.
+
+- **The length is used as soon as the scan reports it.** `confirm_film_after_scan`
+  (`rip.py`) reruns the lookup with the one selected title's length, about
+  thirty seconds into the job instead of after the whole rip. The notification
+  that someone is needed moved there too: nobody is called over for a question
+  the length answers.
+- **The first, label-only lookup no longer sounds like a stop.** It logs "Not
+  sure yet which film this is ... checked again as soon as the disc scan gives
+  the length" (`UNSURE_BEFORE_RIP_PREFIX`; the UI's offer keys off it).
+- **The year the disc was made rules films out** (`jobs.disc_year`, read from
+  `VIDEO_TS.IFO` / `index.bdmv`; schema version 6). A film cannot be newer than
+  its disc. It never favours a film: that was tried, and a replay of 48 ripped
+  discs caught it taking a 2017 pressing of Descendants for Descendants 2.
+- **A label-only pick is held when films share the exact title.** The replay
+  showed the old first lookup choosing Peter Pan (1953) for the 2003 film and
+  Alice in Wonderland (2010) for the 1951 one; the post-rip pass corrected
+  both, but the wrong film was on screen for the length of the rip.
+- **A guard that asks is no longer overruled.** `_sequel_number_unexplained`
+  logged "asking rather than guessing" and the single-primary heuristic then
+  picked the film anyway.
+
+Replay of the 48 finished single-film jobs, against their final answers: label
+alone 16 right / 32 not sure / 0 wrong (was 23 / 23 / 2 wrong); with the
+scanned length 35 right / 13 asked / 0 wrong. The 13 are mostly labels the
+search cannot match to a title (`HARRY_POTTER_2`, `Cinderella_3`), which is the
+next thing worth doing here. A year in an underscored label
+(`DESCENDANTS_2008`) is not read as a year: `_extract_year` uses ``, and `_`
+is a word character.
+
+Not run on a real disc yet: the after-scan lookup and the disc-year read as
+part of a job (the reader was tried on the disc in the drive by hand).
+
+**A disc the drive never showed.** Descendants 3 went in, MakeMKV and Windows
+both saw an empty drive, auto mode moved to rescue imaging forty seconds later
+and the job then waited the full hour for the disc to "come back" before
+failing. A drive that has shown no disc since the job began now gets five
+minutes (`NEVER_SEEN_WAIT_SECONDS`) and says to reseat the disc.
+
+## A Blu-ray image does not open (2026-12-06)
+
+Tried on Dumbo (40.8 GB): `rescue image` read every sector in 39 minutes with
+no dropouts, and `makemkvcon info iso:` on the result said "Failed to open
+disc" with no titles, where the disc itself gives ten. Every title in the
+image was reported a few seconds long. So rescue imaging stays DVD-only.
+
+The same disc showed the cost of pretending otherwise: its rip lost the drive
+two minutes in, auto mode turned to rescue imaging, and the job waited an hour
+for a disc to image that could not have been ripped from the image. The kind
+of disc is now read from the saved scan (`CINFO:1`, code 6206 DVD / 6209
+Blu-ray) and rescue is chosen from `RESCUE_STRATEGIES` in `rip.py`; a Blu-ray
+has no entry, so the drive's failure is reported at once. A strategy returns a
+`RescueSource` (what MakeMKV is pointed at, and the disc it came from), so a
+way to rescue Blu-rays is one function and one entry.
+
+**Answered 2026-12-07: it opens as a backup folder, not as an image.** Same
+disc, MakeMKV 2.0.0:
+
+| What MakeMKV was given | Result |
+| --- | --- |
+| `iso:` the sector copy | Failed to open disc |
+| `iso:` the copy with `discatt.dat` beside it | Failed to open disc |
+| `file:` a folder of the copy's files (image mounted, `AACS`/`BDMV`/`CERTIFICATE` linked in) | Failed to open disc |
+| `file:` the same folder plus `discatt.dat` | 10 titles, feature 1:51:56 |
+
+The feature then ripped from that folder (32.3 GB, 1:51:56, decodes at the
+start, middle and end). `discatt.dat` is 1383 bytes and MakeMKV's own
+`backup disc:N <folder>` (left encrypted) writes it 15 seconds in, long before
+any stream is read. The source must be `disc:N`; `backup` refuses `dev:`.
+
+MakeMKV's own backup is not the fallback: on this run the drive dropped the
+disc 71 minutes in ("TRAY OPEN", 28.9 GB into `00800.m2ts`), the backup threw
+the feature file away and finished with nine titles. The sector copy then read
+the same disc 100% in 57 minutes.
+
+**Not built yet.** A `"bluray"` entry in `RESCUE_STRATEGIES` would: start
+MakeMKV's backup just long enough to get `discatt.dat` and stop it; make the
+resumable sector copy (lifting the DVD size cap for this kind); present the
+copy's files as a folder with `discatt.dat` and return `file:<folder>` as the
+`RescueSource`. Open questions: presenting the files without mounting (mounting
+an ISO shows up as a second drive to MakeMKV and needs cleaning up after a
+crash; reading the UDF ourselves or copying the files out costs another 40 GB),
+and whether a copy with unread sectors still opens.
+
+**Do not query the drive during a rip.** That Dumbo drop came within a minute
+of a `Win32_CDROMDrive` query made from outside the job, and the job could not
+see the disc for the hour a watcher repeated the query every 30 seconds. Not
+proven, but anything watching a rip should read the database, not the drive.
+
 ## Next up (found by running the app on real discs)
 
 - **Verify positional episode assignments with OCR.** When title count matches

@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from autorippr.rip import (
 )
 from autorippr.tmdb import (
     TmdbError,
+    UNSURE_BEFORE_RIP_PREFIX,
     fetch_tmdb_tv_episodes,
     fetch_tv_show_seasons,
     identify_job_with_tmdb,
@@ -468,7 +470,11 @@ def _build_review_state(
         and selected_media is None
         and any(
             str(entry.get("message") or "").startswith(
-                ("TMDB candidates need manual review", "TMDB search returned no candidates")
+                (
+                    "TMDB candidates need manual review",
+                    "TMDB search returned no candidates",
+                    UNSURE_BEFORE_RIP_PREFIX,
+                )
             )
             for entry in logs
         )
@@ -478,8 +484,9 @@ def _build_review_state(
     if tmdb_needed:
         if tmdb_early:
             tmdb_reason = (
-                "TMDB could not tell which movie this is from the disc label. Choose it now "
-                "and the job will carry straight on when the rip finishes."
+                "Not sure yet which movie this is. It is checked again against the length of "
+                "the film once the disc has been scanned; or choose it now, and the job will "
+                "carry straight on when the rip finishes."
             )
         elif multi_movie_mode:
             tmdb_reason = (
@@ -568,7 +575,7 @@ def _build_review_state(
         # of its timestamps freeze together when the process writing them dies.
         abandoned_seconds = _seconds_since_heartbeat(progress_row)
         stall_seconds = _seconds_since_last_advance(progress_row)
-        if str((progress_row or {}).get("kind") or "") == "waiting":
+        if str((progress_row or {}).get("kind") or "") in ("waiting", "rescue"):
             # Deliberately idle: backing off before retrying a drive that lost
             # the disc. Still beating, so the abandoned check stays live.
             stall_seconds = None
@@ -843,12 +850,126 @@ def build_parser() -> argparse.ArgumentParser:
     pipeline_resume = pipeline_sub.add_parser("resume-all", help="Resume all incomplete jobs")
     pipeline_resume.add_argument("--mock-rip", action="store_true")
 
+    rescue_parser = sub.add_parser("rescue", help="Rescue imaging: a resumable sector copy of a disc")
+    rescue_sub = rescue_parser.add_subparsers(dest="rescue_command", required=True)
+    rescue_image = rescue_sub.add_parser("image", help="Copy a disc to an image file, resuming an earlier copy")
+    rescue_image.add_argument("--drive", required=True, help="Drive letter, e.g. D:")
+    rescue_image.add_argument("--out", required=True, help="Folder for disc.iso and disc.map.json")
+    rescue_image.add_argument("--retry-passes", type=int, default=2)
+    rescue_image.add_argument("--max-minutes", type=float, default=0.0, help="Stop after this long; 0 = no limit")
+    rescue_image.add_argument(
+        "--settle-minutes", type=float, default=30.0, help="Time allowed on parts that would not read; 0 = no limit"
+    )
+    rescue_status = rescue_sub.add_parser("status", help="Report what an image holds so far")
+    rescue_status.add_argument("--out", required=True)
+
     return parser
+
+
+def _run_rescue_command(args) -> int:
+    """
+    Image a disc outside any job. Progress goes to stderr; stdout is one JSON
+    document, as for every other command.
+    """
+    from autorippr import rescue
+    from autorippr.rip import _disc_identity
+
+    out = Path(args.out)
+    image_path, map_path = out / "disc.iso", out / "disc.map.json"
+    if args.rescue_command == "status":
+        state = rescue.load_state(map_path)
+        if not state:
+            print(json.dumps({"found": False, "map": str(map_path)}, indent=2))
+            return 0
+        m = state["map"]
+        print(
+            json.dumps(
+                {
+                    "found": True,
+                    "disc": state.get("disc"),
+                    "stats": state.get("stats"),
+                    "total_sectors": m.total_sectors,
+                    "good_sectors": m.count(rescue.GOOD),
+                    "bad_sectors": m.count(rescue.BAD),
+                    "suspect_sectors": m.count(rescue.SUSPECT),
+                    "untried_sectors": m.count(rescue.UNTRIED),
+                    "good_percent": round(100.0 * m.count(rescue.GOOD) / max(1, m.total_sectors), 4),
+                    "complete": m.complete,
+                    "ranges": len(m.ranges()),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    out.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + args.max_minutes * 60.0 if args.max_minutes > 0 else None
+
+    def report(p: dict) -> None:
+        total = max(1, int(p["total_sectors"]))
+        rate = float(p.get("bytes_per_second") or 0.0) / 1048576.0
+        print(
+            f"{p['phase']:<28} {100.0 * p['good_sectors'] / total:7.3f}% good  "
+            f"bad={p['bad_sectors']} suspect={p['suspect_sectors']} untried={p['untried_sectors']} "
+            f"dropouts={p['dropouts']} at={p['position_sector']} {rate:.2f} MB/s",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def wait_for_disc() -> None:
+        print("drive lost the disc; waiting 20s", file=sys.stderr, flush=True)
+        time.sleep(20.0)
+
+    def unlock(released) -> None:
+        from autorippr.rip import unlock_drive_with_makemkv
+
+        print("copy-protected sector refused; asking MakeMKV to open the disc", file=sys.stderr, flush=True)
+        began = time.monotonic()
+        ok = unlock_drive_with_makemkv(load_config(args.config), args.drive, released)
+        print(f"drive {'released the sector' if ok else 'still locked'} after {time.monotonic() - began:.0f}s", file=sys.stderr, flush=True)
+
+    try:
+        device = rescue.WindowsDiscDevice(args.drive)
+        result = rescue.rescue_disc(
+            device,
+            image_path,
+            map_path,
+            disc=_disc_identity(args.drive),
+            options=rescue.RescueOptions(
+                retry_passes=args.retry_passes,
+                progress_every_seconds=10.0,
+                settle_budget_seconds=args.settle_minutes * 60.0,
+            ),
+            should_continue=(lambda: time.monotonic() < deadline) if deadline else None,
+            on_progress=report,
+            wait_for_disc=wait_for_disc,
+            unlock=unlock,
+        )
+    except rescue.RescueLocked as exc:
+        print(f"Rescue error: the drive would not release copy-protected sectors: {exc}", file=sys.stderr)
+        return 5
+    except rescue.RescueCancelled:
+        print(json.dumps({"stopped": True, "reason": "time limit", "image": str(image_path)}, indent=2))
+        return 0
+    except (rescue.DeviceGone, rescue.ReadError, OSError) as exc:
+        print(f"Rescue error: {exc}", file=sys.stderr)
+        return 5
+    state = rescue.load_state(map_path)
+    gaps = [(a, n) for a, n, status in state["map"].ranges() if status != rescue.GOOD] if state else []
+    unread_files = [
+        {"file": path, "sectors": count}
+        for path, count in rescue.files_missing_sectors(rescue.image_files(image_path), gaps)
+    ]
+    print(json.dumps(dict(result.to_dict(), image=str(image_path), unread_files=unread_files), indent=2))
+    return 0
 
 
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.command == "rescue":
+        return _run_rescue_command(args)
 
     if args.command == "makemkv-status":
         raw = _load_json_file(Path(args.config)) or {}

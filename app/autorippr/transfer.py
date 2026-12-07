@@ -1,4 +1,5 @@
 import hashlib
+import json
 import re
 import shutil
 import time
@@ -8,6 +9,7 @@ from typing import Any
 
 from .config import AppConfig
 from .progress import clear_progress, upsert_progress
+from .rescue import GOOD, REPLACES_RECORD, load_state
 from .state import append_job_log
 
 
@@ -134,21 +136,59 @@ def transfer_job_outputs(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
                 )
                 conn.commit()
                 continue
-            message = f"destination_exists:{nas_final}"
+            verdict = _rescue_replacement(conn, cfg, job_id, nas_final)
+            if verdict == "no better":
+                conn.execute(
+                    """
+                    UPDATE outputs
+                    SET nas_path = ?, checksum_sha256 = ?, transfer_status = 'done',
+                        transfer_attempts = transfer_attempts + 1, last_error = NULL
+                    WHERE id = ?
+                    """,
+                    (str(nas_final), nas_checksum, out_id),
+                )
+                _record_attempt(conn, out_id, "success", "rescue_reread_no_better")
+                append_job_log(
+                    conn,
+                    job_id,
+                    "WARNING",
+                    (
+                        "No more of the disc could be read than last time, so the copy already on the NAS "
+                        f"is left as it is: {nas_final.name}"
+                    ),
+                    None,
+                    None,
+                )
+                copied.append(
+                    {"output_id": out_id, "nas_path": str(nas_final), "checksum_sha256": nas_checksum, "already_present": True}
+                )
+                conn.commit()
+                continue
+            if verdict != "better":
+                message = f"destination_exists:{nas_final}"
+                append_job_log(
+                    conn,
+                    job_id,
+                    "ERROR",
+                    (
+                        "NAS destination already exists with different content; refusing to overwrite. "
+                        "Review TMDB selection or move/remap the existing remote file first."
+                    ),
+                    None,
+                    None,
+                )
+                _record_failure(conn, out_id, message)
+                errors.append({"output_id": out_id, "error": message})
+                continue
             append_job_log(
                 conn,
                 job_id,
-                "ERROR",
-                (
-                    "NAS destination already exists with different content; refusing to overwrite. "
-                    "Review TMDB selection or move/remap the existing remote file first."
-                ),
+                "INFO",
+                f"More of the disc was read this time; replacing the earlier copy on the NAS: {nas_final.name}",
                 None,
                 None,
             )
-            _record_failure(conn, out_id, message)
-            errors.append({"output_id": out_id, "error": message})
-            continue
+            conn.commit()
 
         ok, checksum, err = _copy_with_retry(
             conn=conn,
@@ -190,6 +230,33 @@ def transfer_job_outputs(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
     )
     conn.commit()
     return {"job_id": job_id, "copied": copied, "errors": errors}
+
+
+def _rescue_replacement(conn, cfg: AppConfig, job_id: str, nas_final: Path) -> str | None:
+    """
+    Whether this job may replace a file an earlier job put on the NAS.
+
+    Only when this job took over the rescue image that earlier job kept (the
+    same disc, read again to fill gaps) and the file is that job's own output.
+    "better" if more of the disc has been read since, "no better" if not, and
+    None for every other conflict, which stays a person's call.
+    """
+    job_dir = Path(cfg.staging_root) / "jobs" / job_id
+    try:
+        record = json.loads((job_dir / "logs" / REPLACES_RECORD).read_text(encoding="utf-8"))
+        earlier_job = str(record["job_id"])
+        good_before = int(record["good_sectors"])
+        owned = conn.execute(
+            "SELECT 1 FROM outputs WHERE job_id = ? AND nas_path = ? LIMIT 1", (earlier_job, str(nas_final))
+        ).fetchone()
+        if not owned:
+            return None
+        saved = load_state(job_dir / "rescue" / "disc.map.json")
+        if not saved:
+            return None
+        return "better" if saved["map"].count(GOOD) > good_before else "no better"
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _copy_with_retry(

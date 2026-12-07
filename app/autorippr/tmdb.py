@@ -32,7 +32,27 @@ class DiscHints:
     detected_disc: int | None = None
 
 
-def identify_job_with_tmdb(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
+# How the log line that says "not sure yet" starts. The UI's offer to choose the
+# film while it rips is raised from this line, so it is matched by prefix.
+UNSURE_BEFORE_RIP_PREFIX = "Not sure yet which film this is"
+
+
+def identify_job_with_tmdb(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    *,
+    runtime_minutes: float | None = None,
+    before_rip: bool = False,
+) -> dict[str, Any]:
+    """
+    Work out which film or show a job's disc is, and select it if that is safe.
+
+    ``runtime_minutes`` is the length of the feature as the disc scan reported
+    it, for a lookup made before anything has been ripped. ``before_rip`` says
+    this is such a lookup: being unsure then is not a stop, because the
+    identify stage looks again after the rip.
+    """
     job = conn.execute(
         """
         SELECT id, disc_label, media_type, movie_mode, status, season_number, disc_scope, episode_range_start, episode_range_end
@@ -60,6 +80,8 @@ def identify_job_with_tmdb(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
         if r["duration_seconds"] is not None
     ]
     avg_runtime_minutes = (sum(durations) / len(durations) / 60.0) if durations else None
+    if avg_runtime_minutes is None and runtime_minutes and runtime_minutes > 0:
+        avg_runtime_minutes = float(runtime_minutes)
 
     primary_query = _normalize_identify_query(disc_label, media_type)
     query_variants = _build_identify_queries(conn, cfg, job_id, primary_query or hints.normalized_query, media_type)
@@ -72,9 +94,12 @@ def identify_job_with_tmdb(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
         hint_season=season_hint,
         avg_runtime_minutes=avg_runtime_minutes,
     )
+    threshold = float(cfg.tmdb_confidence_threshold)
+    disc_year = _job_disc_year(conn, job_id) if media_type == "movie" and hints.detected_year is None else None
+    undated_leader = _leader(ranked, media_type)
+    ranked = _rescore_with_disc_year(ranked, disc_year)
     _persist_tmdb_candidates(conn, job_id, ranked)
 
-    threshold = float(cfg.tmdb_confidence_threshold)
     movie_mode = str(job["movie_mode"] or "single")
     required_movie_slots = _required_movie_slots(movie_mode)
     selected_movie_slots = list_selected_movie_slots(conn, job_id) if media_type == "movie" and movie_mode != "single" else []
@@ -89,8 +114,13 @@ def identify_job_with_tmdb(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
         selected = None
     else:
         needs_review = not selected or selected["score"] < threshold
+        # A guard that asks on purpose. The heuristic below exists to rescue a
+        # score just under the threshold, and must not overrule a guard: it
+        # did, so a sequel-numbered label was logged as "asking rather than
+        # guessing" and then guessed anyway.
+        held = False
         if not needs_review and selected and _sequel_number_unexplained(disc_label, selected, same_type_ranked):
-            needs_review = True
+            needs_review = held = True
             append_job_log(
                 conn,
                 job_id,
@@ -101,7 +131,29 @@ def identify_job_with_tmdb(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
                 None,
             )
             conn.commit()
-        if needs_review and selected:
+        if (
+            not needs_review
+            and selected
+            and before_rip
+            and avg_runtime_minutes is None
+            and _same_title_lacks_runtime_proof(same_type_ranked, media_type)
+        ):
+            # Several films share this exact title and nothing but the label
+            # has been looked at. "PETER_PAN" scored 0.77 for the 1953 film on
+            # a disc of the 2003 one, and "Alice_In_Wonderland" picked 2010
+            # for 1951. The length tells them apart, and it is seconds away.
+            needs_review = held = True
+        if (
+            not needs_review
+            and selected
+            and _disc_year_decided(selected, undated_leader, threshold)
+            and not _runtime_backs(selected, same_type_ranked, media_type)
+        ):
+            # Ruling out the leader because it is newer than the disc rests
+            # on the disc's date being right. That may change the choice only
+            # when the length of the film agrees with what is left.
+            needs_review = held = True
+        if needs_review and selected and not held:
             auto_selected_by_heuristic = _should_auto_select_primary_candidate(
                 ranked=same_type_ranked,
                 requested_media_type=media_type,
@@ -153,7 +205,10 @@ def identify_job_with_tmdb(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
                 if selected
                 else "TMDB search returned no candidates; manual review required"
             )
-        append_job_log(conn, job_id, "WARNING", reason, None, None)
+        if before_rip and selected and not (media_type == "movie" and movie_mode != "single"):
+            _log_unsure_before_rip(conn, job_id, selected, avg_runtime_minutes)
+        else:
+            append_job_log(conn, job_id, "WARNING", reason, None, None)
 
     conn.commit()
     return {
@@ -163,6 +218,7 @@ def identify_job_with_tmdb(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
         "detected_season": season_hint,
         "detected_year": hints.detected_year,
         "avg_runtime_minutes": avg_runtime_minutes,
+        "disc_year": disc_year,
         "disc_scope": job["disc_scope"],
         "episode_range_start": job["episode_range_start"],
         "episode_range_end": job["episode_range_end"],
@@ -174,6 +230,116 @@ def identify_job_with_tmdb(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
         "selected_movie_slots": selected_movie_slots,
         "top_candidates": ranked[:10],
     }
+
+
+def _log_unsure_before_rip(conn, job_id: str, leader: dict[str, Any], runtime_minutes: float | None) -> None:
+    """
+    Say, once, that the film is not settled yet and what happens next.
+
+    This used to read "TMDB candidates need manual review" as the rip started,
+    which sounds like a stop. It is not one: the film's length is known half
+    a minute later, and looking again with it usually settles the matter.
+    """
+    said = conn.execute(
+        "SELECT 1 FROM job_logs WHERE job_id = ? AND message LIKE ? LIMIT 1",
+        (job_id, UNSURE_BEFORE_RIP_PREFIX + "%"),
+    ).fetchone()
+    if said:
+        return
+    guess = str(leader.get("title") or "").strip()
+    if guess and leader.get("year"):
+        guess = f"{guess} ({leader['year']})"
+    known = "the disc label and the length of the film" if runtime_minutes else "the disc label alone"
+    append_job_log(
+        conn,
+        job_id,
+        "INFO",
+        f"{UNSURE_BEFORE_RIP_PREFIX} from {known}"
+        + (f"; the best guess is {guess}" if guess else "")
+        + ". It is checked again as soon as the disc scan gives the length of the film.",
+        None,
+        None,
+    )
+
+
+def _job_disc_year(conn, job_id: str) -> int | None:
+    try:
+        row = conn.execute("SELECT disc_year FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    except Exception:  # noqa: BLE001 - a database from before the column
+        return None
+    if row is None or row["disc_year"] is None:
+        return None
+    return int(row["disc_year"])
+
+
+def _leader(ranked: list[dict[str, Any]], media_type: str) -> dict[str, Any] | None:
+    """The leading candidate of the job's own kind, as (id, score) is all that is kept."""
+    for candidate in ranked:
+        if str(candidate.get("media_type") or "") == media_type:
+            return {"tmdb_id": candidate.get("tmdb_id"), "score": float(candidate.get("score") or 0.0)}
+    return None
+
+
+def _score_disc_year(disc_year: int, film_year: int | None) -> float:
+    """
+    Whether a film can be on a disc made in ``disc_year``: 0.0 when it cannot,
+    0.5 -- no opinion -- when it can.
+
+    The year only ever rules a film out. Favouring films from the disc's own
+    year was tried and replayed against 48 ripped discs: it bought nothing the
+    film's length had not already settled, and it took a 2017 pressing of
+    Descendants for Descendants 2, which came out that year and runs a minute
+    shorter. Discs of older films are pressed every year, most of all the year
+    a sequel or a remake arrives.
+    """
+    if film_year is None:
+        return 0.5
+    # TMDB dates a film by its first release; a disc made in December for a
+    # film dated January is not a contradiction, so one year's grace.
+    return 0.0 if film_year > disc_year + 1 else 0.5
+
+
+def _rescore_with_disc_year(ranked: list[dict[str, Any]], disc_year: int | None) -> list[dict[str, Any]]:
+    """Fold the year the disc was made into each movie candidate's score."""
+    if disc_year is None or not ranked:
+        return ranked
+    for candidate in ranked:
+        breakdown = candidate.get("score_breakdown")
+        if str(candidate.get("media_type") or "") != "movie" or not isinstance(breakdown, dict):
+            continue
+        weight = float((breakdown.get("weights") or {}).get("year_proximity") or 0.0)
+        previous = float(breakdown.get("year_proximity") or 0.0)
+        actual = _score_disc_year(disc_year, candidate.get("year"))
+        candidate["score"] = round(float(candidate.get("score") or 0.0) + (actual - previous) * weight, 6)
+        breakdown["year_proximity"] = round(actual, 6)
+        breakdown["disc_year"] = disc_year
+    return sorted(ranked, key=lambda x: x["score"], reverse=True)
+
+
+def _disc_year_decided(
+    selected: dict[str, Any],
+    undated_leader: dict[str, Any] | None,
+    threshold: float,
+) -> bool:
+    """True when the pick would not have been made without the disc's year."""
+    breakdown = selected.get("score_breakdown")
+    if not isinstance(breakdown, dict) or breakdown.get("disc_year") is None:
+        return False
+    if undated_leader is None:
+        return True
+    return undated_leader["tmdb_id"] != selected.get("tmdb_id") or undated_leader["score"] < threshold
+
+
+# Close enough for a film's length to back up a hint that is not proof.
+RUNTIME_BACKING_DELTA_MINUTES = 5.0
+
+
+def _runtime_backs(selected: dict[str, Any], ranked: list[dict[str, Any]], media_type: str) -> bool:
+    """True when the length of the film agrees with the pick and singles it out."""
+    delta = _runtime_delta(selected)
+    if delta is None or delta > RUNTIME_BACKING_DELTA_MINUTES:
+        return False
+    return not _same_title_lacks_runtime_proof(ranked, media_type)
 
 
 def search_job_with_tmdb_query(conn, cfg: AppConfig, job_id: str, query: str) -> dict[str, Any]:
@@ -911,6 +1077,34 @@ def lookup_movie_runtime_minutes(conn, cfg: AppConfig, queries: list[str]) -> fl
         if movies:
             return _fetch_candidate_runtime(conn, cfg, movies[0])
     return None
+
+
+def job_movie_runtime_minutes(conn, cfg: AppConfig, job_id: str) -> float | None:
+    """
+    The runtime of the film this job has been identified as, or None.
+
+    The film already chosen for the job if there is one, otherwise the leading
+    candidate from the lookup made as the rip started. That lookup searches by
+    disc label, which finds films the title name inside the disc does not:
+    TMDB has "Bambi", and nothing called "Bambi Signature Collection".
+    """
+    row = conn.execute(
+        "SELECT tmdb_id FROM job_selected_media WHERE job_id = ? AND media_type = 'movie'",
+        (job_id,),
+    ).fetchone()
+    if row is None:
+        row = conn.execute(
+            """
+            SELECT tmdb_id FROM tmdb_candidates
+            WHERE job_id = ? AND media_type = 'movie'
+            ORDER BY selected DESC, score DESC, id ASC
+            LIMIT 1
+            """,
+            (job_id,),
+        ).fetchone()
+    if row is None or row["tmdb_id"] is None:
+        return None
+    return _fetch_candidate_runtime(conn, cfg, {"media_type": "movie", "tmdb_id": int(row["tmdb_id"])})
 
 
 def _fetch_candidate_runtime(conn, cfg: AppConfig, candidate: dict[str, Any]) -> float | None:
