@@ -2678,6 +2678,20 @@ export default function App() {
                         </small>
                       </label>
                       <label>
+                        <span>Allow the disc scan (minutes)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={configDraft.disc_scan_timeout_minutes ?? "10"}
+                          onChange={(e) => setConfigDraft((value) => ({ ...value, disc_scan_timeout_minutes: e.target.value }))}
+                        />
+                        <small>
+                          How long MakeMKV may take to read the disc's title list before ripping. Slow drives can
+                          need several minutes for a copy-protected DVD. A scan that runs out of time is tried once
+                          more with double the time.
+                        </small>
+                      </label>
+                      <label>
                         <span>Notification webhook URL</span>
                         <input
                           type="password"

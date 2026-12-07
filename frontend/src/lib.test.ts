@@ -278,6 +278,20 @@ describe("config draft coercion", () => {
     expect(saved.rescue_retry_passes).toBe(2);
     expect(saved.rescue_settle_minutes).toBe(30);
   });
+
+  it("shows the disc scan limit in minutes and saves it in seconds", () => {
+    const draft = buildConfigDraft({ disc_scan_timeout_seconds: 300 });
+    expect(draft.disc_scan_timeout_minutes).toBe("5");
+    expect(buildConfigDraft({}).disc_scan_timeout_minutes).toBe("10");
+    const saved = coerceConfigDraft({ ...draft, disc_scan_timeout_minutes: "15" });
+    expect(saved.disc_scan_timeout_seconds).toBe(900);
+    expect("disc_scan_timeout_minutes" in saved).toBe(false);
+  });
+
+  it("never saves a disc scan limit of zero", () => {
+    expect(coerceConfigDraft({ disc_scan_timeout_minutes: "0" }).disc_scan_timeout_seconds).toBe(600);
+    expect(coerceConfigDraft({ disc_scan_timeout_minutes: "" }).disc_scan_timeout_seconds).toBe(600);
+  });
 });
 
 describe("display helpers", () => {

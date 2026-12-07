@@ -109,7 +109,7 @@ class AppConfig:
     rip_min_title_seconds: int = 120
     # Blu-ray playlist scans routinely take 1-3 minutes; the old hard-coded
     # 45s cap timed them out and discarded the title metadata.
-    disc_scan_timeout_seconds: int = 300
+    disc_scan_timeout_seconds: int = 600
     # Eject as soon as nothing needs the disc any more -- after identification,
     # including when the job pauses for review. Ripping alone is not enough:
     # DVD menu analysis reads VIDEO_TS straight off the drive. The name is kept
@@ -254,7 +254,7 @@ def load_config(config_path: str) -> AppConfig:
         collision_policy=collision_policy,
         rip_title_selection=title_selection,
         rip_min_title_seconds=int(merged.get("rip_min_title_seconds", 120)),
-        disc_scan_timeout_seconds=int(merged.get("disc_scan_timeout_seconds", 300)),
+        disc_scan_timeout_seconds=int(merged.get("disc_scan_timeout_seconds", 600)),
         eject_after_rip=_as_bool(merged.get("eject_after_rip"), False),
         verify_transfers=_as_bool(merged.get("verify_transfers"), False),
         clear_local_after_transfer=_as_bool(merged.get("clear_local_after_transfer"), False),
