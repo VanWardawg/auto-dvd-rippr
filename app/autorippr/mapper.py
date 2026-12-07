@@ -22,6 +22,35 @@ class MappingError(RuntimeError):
     pass
 
 
+class StaleMappingError(MappingError):
+    """The job or its mappings changed while this mapping run was planning.
+
+    Not a failure of the job: something newer (a person's review, or the
+    pipeline moving on) has already superseded this run's answer.
+    """
+
+
+# A remap deletes the job's outputs, split plans and finalized files. While the
+# pipeline is working from those, a remap pulls them out from under it.
+_REMAP_BLOCKED_STATUSES = frozenset({"splitting", "renaming", "transcoding", "copying"})
+
+
+def _mapping_state(conn, job_id: str) -> tuple:
+    """What a mapping run must find unchanged before it may write its result."""
+    job = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    rows = conn.execute(
+        """
+        SELECT id, rip_title_id, season_number, episode_start, episode_end,
+               tmdb_episode_ids_json, manual_override, needs_split
+        FROM episode_mappings
+        WHERE job_id = ?
+        ORDER BY id
+        """,
+        (job_id,),
+    ).fetchall()
+    return (job["status"] if job else None, tuple(tuple(r) for r in rows))
+
+
 # How far outside the stated disc range to keep looking. Two episodes covers
 # the usual cause -- a set that does not divide evenly -- without reopening the
 # whole season to a mismatch.
@@ -142,9 +171,17 @@ def _clock_seconds(value: str) -> float | None:
 
 
 def _job_disc_drive(conn, job_id: str) -> str | None:
-    """The drive this job's disc was read from, if it is recorded."""
-    row = conn.execute("SELECT optical_drive FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if not row:
+    """
+    The drive this job's disc is in, or None once the job has ejected it.
+
+    Checking only that the drive letter has *a* disc was not enough with a
+    single drive: after the eject the next disc goes into the same bay, and
+    menu OCR read that one -- the wrong show, mid-rip -- until ffmpeg timed out.
+    """
+    row = conn.execute(
+        "SELECT optical_drive, disc_released_at FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    if not row or row["disc_released_at"]:
         return None
     drive = str(row["optical_drive"] or "").strip()
     return drive or None
@@ -332,6 +369,20 @@ def _cached_show_detail(conn, cfg: AppConfig, tmdb_show_id: int) -> dict[str, An
 
 
 def map_job_episodes(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
+    # Planning below can run OCR for many minutes, and the UI starts a remap as
+    # a detached process ("Update range & remap", "Re-run Mapping"). On an
+    # Arrested Development disc one started at 12:35, the person carried on
+    # reviewing, the job went through renaming and transcoding, and at 12:47 the
+    # remap landed mid-copy: it replaced the mappings the review had been made
+    # on and crashed the copy with a foreign-key error, leaving files on the NAS
+    # with no record of them. So: refuse to start while the pipeline is working
+    # downstream, and refuse to write if anything moved while we were planning.
+    state_at_start = _mapping_state(conn, job_id)
+    if state_at_start[0] in _REMAP_BLOCKED_STATUSES:
+        raise StaleMappingError(
+            f"Not re-mapping while the job is {state_at_start[0]}; that would delete "
+            "the files it is working on. Wait for it to finish or fail, then re-map."
+        )
     selected = conn.execute(
         """
         SELECT
@@ -442,20 +493,18 @@ def map_job_episodes(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
                 f"Episode {range_start} is not in season {season_number} on TMDB."
             )
 
-    _clear_downstream_state_for_remap(conn, cfg, job_id)
+    # Nothing is written until planning and verification are done. Both can run
+    # OCR for minutes, and a write here would hold SQLite's write lock the whole
+    # time -- every other process (starting the next disc, resuming, saving a
+    # review) then waited 30s for it and failed with "database is locked". A
+    # Friday Night Lights job held it for nearly four minutes this way.
+    stream_order_note = None
     stream_ordered = _rows_in_stream_order(cfg, job_id, rip_rows)
     if stream_ordered is not None:
-        append_job_log(
-            conn,
-            job_id,
-            "INFO",
-            (
-                "This Blu-ray lists its titles out of order; episodes are assigned in the order "
-                "the video streams are stored on the disc instead: "
-                + ", ".join(Path(str(r["source_file"] or "")).name for r in stream_ordered)
-            ),
-            None,
-            None,
+        stream_order_note = (
+            "This Blu-ray lists its titles out of order; episodes are assigned in the order "
+            "the video streams are stored on the disc instead: "
+            + ", ".join(Path(str(r["source_file"] or "")).name for r in stream_ordered)
         )
         rip_rows = stream_ordered
     if single_target is not None:
@@ -473,6 +522,28 @@ def map_job_episodes(conn, cfg: AppConfig, job_id: str) -> dict[str, Any]:
     # through every one of them. For a normal disc every target shares a
     # season and this is a no-op; for a compilation it is the whole point.
     season_by_episode_id = {t.tmdb_episode_id: t.season_number for t in targets}
+    # Take the write lock before comparing, so nothing can change between the
+    # check and the writes below. (Verification may already have opened a write
+    # transaction by logging; then the lock is already ours.)
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    if _mapping_state(conn, job_id) != state_at_start:
+        append_job_log(
+            conn,
+            job_id,
+            "WARNING",
+            "Discarded a mapping run: the job moved on or its episode assignments "
+            "were edited while it ran, so the newer state was kept.",
+            None,
+            None,
+        )
+        conn.commit()
+        raise StaleMappingError(
+            "The job changed while mapping ran; keeping the newer state."
+        )
+    _clear_downstream_state_for_remap(conn, cfg, job_id)
+    if stream_order_note:
+        append_job_log(conn, job_id, "INFO", stream_order_note, None, None)
     conn.execute("DELETE FROM episode_mappings WHERE job_id = ?", (job_id,))
     for row in planned:
         conn.execute(
@@ -2039,12 +2110,16 @@ def _find_best_ocr_menu_match(
                 "fps=1/4,scale=1280:-1,eq=contrast=1.2:brightness=0.05",
                 str(frame_pattern),
             ]
-            extract_proc = subprocess.run(
-                extract_cmd,
-                capture_output=True,
-                timeout=300,
-                check=False,
-            )
+            try:
+                extract_proc = subprocess.run(
+                    extract_cmd,
+                    capture_output=True,
+                    timeout=300,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                # OCR is a hint; a hung or missing ffmpeg must not fail the job.
+                continue
             if extract_proc.returncode != 0:
                 continue
 
@@ -2053,7 +2128,10 @@ def _find_best_ocr_menu_match(
                 stride = max(1, len(frame_files) // 60)
                 frame_files = frame_files[::stride][:60]
             for frame in frame_files:
-                text = _ocr_frame_text(tesseract, frame)
+                try:
+                    text = _ocr_frame_text(tesseract, frame)
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
                 if not text:
                     continue
                 match = _find_best_episode_title_in_text(text, targets)

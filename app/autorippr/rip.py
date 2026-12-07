@@ -375,6 +375,11 @@ def _rip_from_source(
     recorded rather than by what the drive says now.
     """
     _ensure_drive_available(conn, job_id, optical_drive, need_media=not from_image)
+    if not from_image:
+        # Ripping from the drive again means the disc is back in it. A rip from
+        # an image says nothing about what the drive holds now.
+        conn.execute("UPDATE jobs SET disc_released_at = NULL WHERE id = ?", (job_id,))
+        conn.commit()
     disc = image_disc if from_image else _disc_identity(optical_drive)
     kept = _begin_finished_titles(log_dir, rip_output_dir, disc, cfg.rip_min_title_seconds)
     if kept:

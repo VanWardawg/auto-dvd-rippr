@@ -423,6 +423,46 @@ class DiscReleaseTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_mapping_stops_treating_the_drive_as_this_jobs_disc_once_ejected(self) -> None:
+        """
+        Arrested Development, 2026-12-05: the job ejected E:, a Good Life disc
+        went into the same drive, and mapping's menu OCR read that disc mid-rip
+        until ffmpeg timed out and failed the job.
+        """
+        import autorippr.pipeline as pipeline
+        from autorippr import mapper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(root, eject_after_rip=True)
+            conn = open_db(cfg.db_path)
+            try:
+                job_id = create_job(conn, disc_label="AD", media_type="tv", optical_drive="E:")
+                conn.commit()
+                self.assertEqual(mapper._job_disc_drive(conn, job_id), "E:")
+                with patch.object(pipeline, "eject_drive", return_value=True):
+                    pipeline.release_disc(conn, cfg, job_id, reason="rip complete")
+                self.assertIsNone(mapper._job_disc_drive(conn, job_id))
+            finally:
+                conn.close()
+
+    def test_a_failed_eject_leaves_the_disc_readable(self) -> None:
+        import autorippr.pipeline as pipeline
+        from autorippr import mapper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(root, eject_after_rip=True)
+            conn = open_db(cfg.db_path)
+            try:
+                job_id = create_job(conn, disc_label="AD", media_type="tv", optical_drive="E:")
+                conn.commit()
+                with patch.object(pipeline, "eject_drive", return_value=False):
+                    pipeline.release_disc(conn, cfg, job_id, reason="rip complete")
+                self.assertEqual(mapper._job_disc_drive(conn, job_id), "E:")
+            finally:
+                conn.close()
+
     def test_failure_to_eject_is_only_a_warning(self) -> None:
         """A stuck tray must never fail a completed rip."""
         import autorippr.pipeline as pipeline
