@@ -85,6 +85,12 @@ def identify_job_with_tmdb(
 
     primary_query = _normalize_identify_query(disc_label, media_type)
     query_variants = _build_identify_queries(conn, cfg, job_id, primary_query or hints.normalized_query, media_type)
+    # A label with its words run together is searched both ways. "HocusPocus"
+    # alone found only Hocuspocus (1966), which scored over the threshold and
+    # was filed on the NAS; the 1993 film was never among the candidates.
+    spaced_query = _normalize_identify_query(_split_joined_words(disc_label), media_type)
+    if spaced_query and all(variant["query"] != spaced_query for variant in query_variants):
+        query_variants.append({"query": spaced_query, "source": "disc_label_split_words"})
     ranked = _rank_candidates_for_query_variants(
         conn=conn,
         cfg=cfg,
@@ -643,6 +649,15 @@ def _strip_movie_brand_tokens(text: str) -> str:
     )
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+def _split_joined_words(label: str) -> str:
+    """
+    "HocusPocus" -> "Hocus Pocus": a space wherever a capital follows a small
+    letter. Only ever an extra search beside the label as written, because
+    names such as McFarland and WALL-E's kin split wrongly.
+    """
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", label or "")
 
 
 def _movie_query_variants(text: str) -> list[str]:
