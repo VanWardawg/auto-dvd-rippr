@@ -438,6 +438,15 @@ def _find_remote_movie_candidates(conn, nas_root: str, job_id: str, dest_path: P
                 seen.add(str(path))
                 candidates.append(path)
 
+    if candidates:
+        # The job's own record of where its file went is the answer. Guessing
+        # from the names of its TMDB candidates finds other jobs' films: a
+        # Jungle Book filed as the 1942 film could not be moved because The
+        # Jungle Book (2016), ripped from another disc, was also "a match",
+        # and had the record been missing that film would have been the one
+        # moved.
+        return candidates
+
     tmdb_rows = conn.execute(
         """
         SELECT title, year
