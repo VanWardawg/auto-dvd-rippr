@@ -2046,6 +2046,44 @@ DISC_OPEN_ATTEMPTS_BEFORE_RESCUE = 2
 DISC_OPEN_RETRY_DELAY_SECONDS = 30.0
 
 
+def _drive_dropped_out_during_scan(makemkv_output: str) -> bool:
+    """
+    Whether the drive lost the disc while MakeMKV was listing its titles.
+
+    MakeMKV carries on and reports success with whatever it could still read,
+    so the list is short and its numbering is not the disc's. A Newsies
+    Blu-ray scanned as three bonus features, the film itself "skipped", and
+    the longest of them -- 22 minutes -- was filed as the film. A Lion King
+    1 1/2 DVD scanned as six titles of nine, and "title 5" was something else
+    by the time it was ripped. "NOT READY" is the drive having no disc to
+    read; a scratch is a MEDIUM ERROR and leaves the list whole.
+    """
+    return any(
+        line.startswith("MSG:2003,") and "NOT READY" in line for line in (makemkv_output or "").splitlines()
+    )
+
+
+def _log_scan_dropout(conn, job_id: str, attempt: int, attempts: int) -> None:
+    append_job_log(
+        conn=conn,
+        job_id=job_id,
+        level="WARNING",
+        message=(
+            f"The drive lost the disc while it was being scanned (attempt {attempt} of {attempts}), so the "
+            f"list of titles cannot be trusted; waiting {DISC_OPEN_RETRY_DELAY_SECONDS:.0f}s, then scanning again."
+        ),
+        from_status=None,
+        to_status=None,
+    )
+    conn.commit()
+
+
+SCAN_DROPPED_OUT = (
+    "The drive lost the disc while MakeMKV was scanning it, so the list of titles cannot be trusted "
+    "and nothing was ripped. Check the disc is seated and clean, then press Resume."
+)
+
+
 def _could_not_open_disc(makemkv_output: str) -> bool:
     return "failed to open disc" in makemkv_output.lower()
 
@@ -2166,9 +2204,13 @@ def _scan_disc_with_retries(
             _wait_for_drive(conn, job_id, DISC_OPEN_RETRY_DELAY_SECONDS)
             continue
         opened = bool(text) and not _could_not_open_disc(text)
-        if by_title or opened or attempt == attempts or _needs_registration(text):
+        dropped = _drive_dropped_out_during_scan(text)
+        if attempt == attempts or _needs_registration(text) or ((by_title or opened) and not dropped):
             return text, by_title
-        _log_open_retry(conn, job_id, "disc scan", attempt, attempts)
+        if dropped:
+            _log_scan_dropout(conn, job_id, attempt, attempts)
+        else:
+            _log_open_retry(conn, job_id, "disc scan", attempt, attempts)
         _wait_for_drive(conn, job_id, DISC_OPEN_RETRY_DELAY_SECONDS)
     return "", {}
 
@@ -2476,6 +2518,11 @@ def _disc_info_for_rip(
             # Ripping "all" next would fail the same way, after another
             # few minutes of the drive grinding.
             raise RipError(_describe_makemkv_failure(disc_info_text, disc_info_log))
+        if _drive_dropped_out_during_scan(disc_info_text):
+            # Ripping from this list files the wrong title, or a bonus
+            # feature as the film.
+            _forget_disc_scan(log_dir)
+            raise RipError(f"{SCAN_DROPPED_OUT} See log: {disc_info_log}")
         append_job_log(
             conn=conn,
             job_id=job_id,

@@ -32,6 +32,18 @@ COULD_NOT_OPEN = (
     "TCOUNT:0\n"
 )
 OPENED = 'TCOUNT:1\nTINFO:0,9,0,"1:32:00"\n'
+# The Newsies Blu-ray: the film's own playlist is "skipped" and three bonus
+# features are all that is listed, with success reported at the end.
+DROPPED_OUT = (
+    'MSG:3307,0,2,"File 00130.mpls was added as title #2"\n'
+    'MSG:2003,16777216,3,"Error \'Scsi error - NOT READY:MEDIUM NOT PRESENT - TRAY OPEN\' occurred while '
+    "reading '/BDMV/STREAM/00013.m2ts' at offset '0'\"\n"
+    'MSG:5043,16777216,1,"Failed to decode audio/video data for title #3 - invalid mux or internal error, title skipped."\n'
+    'MSG:3016,16777216,1,"Title #00100.mpls was skipped"\n'
+    'MSG:5011,0,0,"Operation successfully completed"\n'
+    "TCOUNT:3\n"
+    'TINFO:2,9,0,"0:21:44"\n'
+)
 # The Mamma Mia Blu-ray, the morning after a beta key lapsed.
 NOT_REGISTERED = (
     'DRV:0,2,999,12,"BD-RE MATSHITA BD-MLT UJ272 1.00 WQ94  113956","MAMMA_MIA","D:"\n'
@@ -137,6 +149,32 @@ class DiscOpenRetryTests(unittest.TestCase):
         self.assertEqual(rip._scan_limit_seconds(text), 5)
         self.assertIn("Opening DVD disc", text)
         self.assertEqual(titles, {})
+
+    def test_a_scan_the_drive_dropped_out_of_is_done_again(self) -> None:
+        (text, titles), calls = self.scan((DROPPED_OUT, {0: {}, 1: {}, 2: {}}), (OPENED, {0: {}}))
+        self.assertEqual(calls, 2)
+        self.assertEqual(titles, {0: {}})
+        messages = [row["message"] for row in self.conn.execute("SELECT message FROM job_logs")]
+        self.assertTrue(any("lost the disc while it was being scanned" in m for m in messages))
+
+    def test_a_scratch_does_not_make_the_list_of_titles_suspect(self) -> None:
+        scratched = (
+            'MSG:2003,0,3,"Error \'Scsi error - MEDIUM ERROR:L-EC UNCORRECTABLE ERROR\' occurred while reading"\n' + OPENED
+        )
+        (text, titles), calls = self.scan((scratched, {0: {}}))
+        self.assertEqual(calls, 1)
+
+    def test_a_list_of_titles_from_a_dropped_scan_is_never_ripped_from(self) -> None:
+        log_dir = self.root / "logs"
+        log_dir.mkdir()
+        results = [(DROPPED_OUT, {0: {}, 1: {}, 2: {}})] * rip.DISC_OPEN_ATTEMPTS
+        with patch.object(rip, "_read_makemkv_disc_info", side_effect=results), patch.object(
+            rip, "_disc_identity", return_value=None
+        ):
+            with self.assertRaises(rip.RipError) as raised:
+                rip._disc_info_for_rip(self.conn, self.cfg, self.job_id, "dev:D:", "D:", log_dir)
+        self.assertIn("lost the disc while MakeMKV was scanning", str(raised.exception))
+        self.assertTrue((log_dir / "makemkv_disc_info.log").exists())
 
     def test_scan_gives_up_after_the_last_attempt(self) -> None:
         (text, _), calls = self.scan(*[(COULD_NOT_OPEN, {})] * rip.DISC_OPEN_ATTEMPTS)
