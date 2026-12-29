@@ -333,7 +333,9 @@ class AdoptTests(KeepBase):
         root = self.root / "jobs" / self.second
         with patch.object(rip, "_disc_identity", return_value=disc), patch.object(
             rip, "_rip_from_source", side_effect=rip_from_source
-        ), patch.object(rip, "_make_rescue_image", side_effect=make_image):
+        ), patch.object(rip, "_make_rescue_image", side_effect=make_image), patch.object(
+            rip, "_disc_kind_on_drive", return_value=None
+        ):
             rip._rip_disc(
                 self.conn, cfg, self.second, "D:", 0, root, root / "rip_output", root / "logs", root / "logs" / "m.log"
             )

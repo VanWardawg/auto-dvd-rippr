@@ -96,8 +96,7 @@ Still open:
       Bear 2's own image was deleted by the build that ripped it.
 - [ ] Kept images are 5-8 GB each and nothing expires them.
 - [ ] The UI shows a finished job's gaps only as the last activity line.
-- [ ] Blu-ray. Gated out by size. Unknown whether MakeMKV opens an AACS image
-      without the drive (it needs the volume ID).
+- [x] Blu-ray: copied as files, not as an image (below, 2026-12-23).
 - [ ] The job-level dropout wait (`_run_rescue` -> `_wait_for_disc`) has only
       run against fakes; the dropouts above went through the CLI command.
 - [ ] Image only the sectors the chosen title uses, instead of the whole disc.
@@ -185,14 +184,29 @@ disc 71 minutes in ("TRAY OPEN", 28.9 GB into `00800.m2ts`), the backup threw
 the feature file away and finished with nine titles. The sector copy then read
 the same disc 100% in 57 minutes.
 
-**Not built yet.** A `"bluray"` entry in `RESCUE_STRATEGIES` would: start
-MakeMKV's backup just long enough to get `discatt.dat` and stop it; make the
-resumable sector copy (lifting the DVD size cap for this kind); present the
-copy's files as a folder with `discatt.dat` and return `file:<folder>` as the
-`RescueSource`. Open questions: presenting the files without mounting (mounting
-an ISO shows up as a second drive to MakeMKV and needs cleaning up after a
-crash; reading the UDF ourselves or copying the files out costs another 40 GB),
-and whether a copy with unread sectors still opens.
+**Built 2026-12-23** (`_rescue_bluray` in `rip.py`), after Newsies stopped on
+a spot the drive could not read 2.5 GB into the film. The open question was
+how to present the copy's files without mounting an image or holding the disc
+twice. Answer: never make the image. The disc's files are read through the
+filesystem and written straight into `rescue/disc/`, by the same engine --
+`FileLayout` lays the files end to end as one run of sectors, so the map,
+resume, dropout handling and "which file lost what" all carry over. Small
+files are read first, streams last. `discatt.dat` comes from
+`makemkvcon backup disc:N` stopped as soon as the file appears. Reading files
+needs no raw access, so unlike the DVD path it does not need administrator.
+
+Not yet run on a real disc -- written while a rip had the drive. Unknown until
+it is:
+
+- [ ] whether uncached reads (`FILE_FLAG_NO_BUFFERING`) work on the drive's
+      UDF volume; the code falls back to cached reads on "invalid parameter"
+- [ ] what Windows returns for a file read when the drive drops the disc
+      (handled: the `_GONE_WINERRORS` codes, or any error while the drive root
+      is not a folder)
+- [ ] whether MakeMKV opens a folder whose streams have zeroed sectors, and
+      what it reports for them (`MSG:4004` is assumed, as for DVDs)
+- [ ] `discatt.dat` when the drive is in the state that failed the rip
+- [ ] only the selected title's streams need copying; everything is copied
 
 **Do not query the drive during a rip.** That Dumbo drop came within a minute
 of a `Win32_CDROMDrive` query made from outside the job, and the job could not

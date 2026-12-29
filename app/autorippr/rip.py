@@ -469,11 +469,16 @@ RESCUE_DIR = "rescue"
 SCAN_FAILED_FOR_RESCUE = "MakeMKV could not scan the disc from the drive"
 RESCUE_IMAGE = "disc.iso"
 RESCUE_MAP = "disc.map.json"
+# A Blu-ray is copied as its files, into this folder, instead of as an image.
+RESCUE_FOLDER = "disc"
+# What MakeMKV's own backup writes beside the files, and will not open a
+# folder of them without.
+DISC_ATTRIBUTES = "discatt.dat"
 # Left in the rescue folder by a rip that used the image, for the step that
 # decides whether the image is deleted or kept.
 RESCUE_RIPPED_FLAG = "ripped-from-image"
-# The largest DVD is 8.5 GB. Anything bigger is a Blu-ray, whose image has not
-# been shown to open in MakeMKV without the drive.
+# The largest DVD is 8.5 GB. Anything bigger is a Blu-ray, whose image
+# MakeMKV will not open: those are copied as files (`_rescue_bluray`).
 RESCUE_MAX_DISC_BYTES = 9_400_000_000
 # Below this share of the disc read, the image is not ripped: too much of the
 # film would be missing. Resume goes on reading from where it stopped.
@@ -481,8 +486,27 @@ RESCUE_MIN_GOOD_FRACTION = 0.99
 RESCUE_DISC_SETTLE_SECONDS = 20.0
 
 
+def _rescue_copy(rescue_dir: Path) -> Path:
+    """The copy of the disc a job holds: the folder of a Blu-ray's files, or a DVD's image."""
+    folder = rescue_dir / RESCUE_FOLDER
+    return folder if folder.is_dir() else rescue_dir / RESCUE_IMAGE
+
+
 def _rescue_started(rescue_dir: Path) -> bool:
-    return (rescue_dir / RESCUE_MAP).is_file() and (rescue_dir / RESCUE_IMAGE).is_file()
+    return (rescue_dir / RESCUE_MAP).is_file() and _rescue_copy(rescue_dir).exists()
+
+
+def _path_bytes(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    return sum(entry.stat().st_size for entry in path.rglob("*") if entry.is_file())
+
+
+def _remove_rescue_copy(path: Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
 
 
 def _rescue_might_help(message: str, log_dir: Path) -> bool:
@@ -551,7 +575,7 @@ def _rip_disc(
                 raise
             drive_error = exc
 
-    kind = _scanned_disc_kind(log_dir)
+    kind = _disc_kind_for_rescue(log_dir, rescue_dir, optical_drive)
     strategy = RESCUE_STRATEGIES.get(kind or DEFAULT_RESCUE_KIND)
     if strategy is None and drive_error is not None:
         # Dumbo, a Blu-ray, lost its drive two minutes in and then sat for an
@@ -623,17 +647,254 @@ def _rescue_dvd(
     return RescueSource(spec=f"iso:{image_path}", disc=image_disc)
 
 
+def _rescue_bluray(
+    conn,
+    cfg: AppConfig,
+    job_id: str,
+    optical_drive: str | None,
+    rescue_dir: Path,
+    *,
+    after_failure: RipError | None = None,
+) -> RescueSource | None:
+    """
+    Copy a Blu-ray's files into a folder MakeMKV can rip from.
+
+    MakeMKV will not open a sector image of a Blu-ray, with or without the
+    drive (Dumbo, 2026-12-06). It opens a folder of the disc's files -- still
+    encrypted, exactly as they are on the disc -- when the `discatt.dat` its
+    own backup writes is beside them. So the files are copied with the
+    resumable engine, through the filesystem, and MakeMKV's backup is run only
+    for the fifteen seconds it takes to write that one small file. Its backup
+    is not the copy: a dropout 71 minutes in cost it the whole film.
+
+    Nothing is decrypted here; MakeMKV does that when it rips the folder.
+    """
+    letter = (optical_drive or "").strip().rstrip("\\/").upper()
+    if not letter or platform.system().lower() != "windows":
+        return None
+    folder = rescue_dir / RESCUE_FOLDER
+    map_path = rescue_dir / RESCUE_MAP
+    # Fetched before the copy and kept outside it until the copy is known to
+    # be of this disc; the folder is emptied when it turns out not to be.
+    fetched = rescue_dir / DISC_ATTRIBUTES
+    in_place = folder / DISC_ATTRIBUTES
+    disc = _disc_identity(optical_drive)
+
+    def note(level: str, message: str) -> None:
+        append_job_log(conn=conn, job_id=job_id, level=level, message=message, from_status=None, to_status=None)
+        conn.commit()
+
+    saved = rescue.load_state(map_path) if folder.is_dir() else None
+    if saved and not (saved.get("disc") or {}).get("files"):
+        saved = None
+    if saved and saved["map"].complete and saved["map"].count(rescue.BAD) == 0 and in_place.is_file():
+        saved_disc = saved.get("disc") or {}
+        if disc is None or rescue.same_disc(saved_disc, dict(disc, total_sectors=saved_disc.get("total_sectors"))):
+            note("INFO", "Using the complete copy of the disc an earlier attempt made; the drive is not needed.")
+            return RescueSource(spec=f"file:{folder}", disc=_image_disc_identity(saved_disc))
+
+    if after_failure is not None:
+        note(
+            "WARNING",
+            f"The rip from the drive failed ({str(after_failure)[:300]}). Switching to a rescue copy: "
+            "the disc's files are copied to this computer a sector at a time, keeping what reads, and "
+            "ripped from that copy.",
+        )
+    try:
+        device = _open_rescue_device(
+            conn, job_id, letter, optical_drive, disc, opener=lambda drive: rescue.WindowsDiscFiles(drive + "\\")
+        )
+    except OSError:
+        return None
+    try:
+        if not any(path.upper().startswith("BDMV/") for path, _ in device.layout.files):
+            # Not a Blu-ray after all; nothing here knows how to rescue it.
+            return None
+        total_bytes = device.total_sectors() * rescue.SECTOR_BYTES
+        resuming = bool(saved) and rescue.same_disc(
+            saved.get("disc"),
+            dict(disc or {}, total_sectors=device.total_sectors(), files=device.layout.to_list()),
+        )
+        have_bytes = saved["map"].count(rescue.GOOD) * rescue.SECTOR_BYTES if resuming else 0
+        _ensure_space_for_image(cfg, total_bytes, new_image=not resuming)
+        if not resuming:
+            in_place.unlink(missing_ok=True)
+            fetched.unlink(missing_ok=True)
+        have_attributes = in_place.is_file() or fetched.is_file()
+        if not have_attributes:
+            have_attributes = _fetch_disc_attributes(conn, cfg, job_id, letter, fetched)
+            if not have_attributes:
+                note(
+                    "WARNING",
+                    "MakeMKV could not open the disc to read what it needs to rip a copy of it. Copying the "
+                    "disc anyway; MakeMKV is asked again once the copy is made.",
+                )
+        if resuming:
+            note(
+                "INFO",
+                f"Resuming the copy of the disc: {have_bytes / 1e9:.2f} of {total_bytes / 1e9:.2f} GB "
+                "was read by earlier attempts and is kept.",
+            )
+        else:
+            note("INFO", f"Copying the disc's files ({total_bytes / 1e9:.2f} GB) to {folder}.")
+        result = _run_rescue(
+            conn, cfg, job_id, device, folder, map_path, optical_drive, disc, layout=device.layout
+        )
+    finally:
+        device.close()
+
+    made = _rescue_outcome(note, result, folder, map_path)
+    if not in_place.is_file():
+        if not fetched.is_file() and not _fetch_disc_attributes(conn, cfg, job_id, letter, fetched):
+            raise RipError(
+                "The disc was copied, but MakeMKV could not open the disc itself, which it must do once "
+                "before it can rip the copy. The copy is kept. Take the disc out, put it back in, and "
+                "press Resume: only that step is repeated."
+            )
+        shutil.move(str(fetched), str(in_place))
+    return RescueSource(spec=f"file:{folder}", disc=made[1])
+
+
+# How long MakeMKV's backup is given to write discatt.dat. It appeared fifteen
+# seconds in on the disc this was worked out on.
+DISC_ATTRIBUTES_TIMEOUT_SECONDS = 300.0
+
+
+def _makemkv_disc_number(drive_list: str, letter: str) -> int | None:
+    """
+    MakeMKV's number for the drive with this letter, from its DRV: lines
+    (DRV:index,visible,enabled,flags,"drive name","disc label","letter").
+    `backup` takes only that number; it refuses `dev:`.
+    """
+    wanted = letter.strip().rstrip("\\/").upper()
+    for raw_line in drive_list.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("DRV:"):
+            continue
+        try:
+            row = next(csv.reader(StringIO(line.partition(":")[2])))
+        except (StopIteration, csv.Error):
+            continue
+        if len(row) >= 7 and str(row[6]).strip().rstrip("\\/").upper() == wanted:
+            try:
+                return int(row[0])
+            except ValueError:
+                return None
+    return None
+
+
+def _fetch_disc_attributes(conn, cfg: AppConfig, job_id: str, letter: str, destination: Path) -> bool:
+    """
+    Have MakeMKV write the disc's `discatt.dat` to destination.
+
+    It is the first thing `makemkvcon backup` writes, long before any stream,
+    so the backup is stopped as soon as the file is there and everything else
+    it started on is thrown away. Best effort: False when MakeMKV could not
+    open the disc. Cancelling the job still stops it.
+    """
+    makemkv = _resolve_makemkv_cli_path(cfg.makemkv_path)
+    if not makemkv.exists():
+        return False
+    scratch = destination.parent / "attributes.tmp"
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    _write_rescue_progress(conn, job_id, {"phase": "MakeMKV is opening the disc"})
+    proc = None
+    try:
+        listing = subprocess.run(
+            [str(makemkv), "-r", "--cache=1", "info", "disc:9999"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+            creationflags=creationflags,
+        )
+        number = _makemkv_disc_number(listing.stdout or "", letter)
+        if number is None:
+            return False
+        shutil.rmtree(scratch, ignore_errors=True)
+        scratch.mkdir(parents=True)
+        proc = subprocess.Popen(
+            [str(makemkv), "-r", "backup", f"disc:{number}", str(scratch)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+        written = scratch / DISC_ATTRIBUTES
+        deadline = time.monotonic() + DISC_ATTRIBUTES_TIMEOUT_SECONDS
+        last_size = -1
+        while time.monotonic() < deadline:
+            _ensure_job_still_ripping(conn, job_id)
+            _write_rescue_progress(conn, job_id, {"phase": "MakeMKV is opening the disc"})
+            try:
+                size = written.stat().st_size
+            except OSError:
+                size = 0
+            # The same size twice running: MakeMKV has finished writing it.
+            if size > 0 and size == last_size:
+                break
+            last_size = size
+            if proc.poll() is not None and size == 0:
+                return False
+            time.sleep(1.0)
+        else:
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(written, destination)
+        return destination.stat().st_size > 0
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 # The one place that says how each kind of disc is rescued. A strategy takes
 # (conn, cfg, job_id, optical_drive, rescue_dir, *, after_failure) and returns
 # a RescueSource, or None when it does not apply and the ordinary rip should
-# stand. A kind with no entry is not rescued at all: a sector copy of a
-# Blu-ray was read perfectly (Dumbo, 2026-12-06) and MakeMKV would not open
-# it, so there is nothing to wait an hour for.
-RESCUE_STRATEGIES: dict[str, Callable[..., RescueSource | None]] = {"dvd": _rescue_dvd}
-# What a disc is taken for when no scan has said: "always" images before any
-# scan, and the DVD strategy turns away a disc too large to be one.
+# stand. A kind with no entry is not rescued at all, and says so at once
+# instead of waiting an hour on a copy that could not help.
+RESCUE_STRATEGIES: dict[str, Callable[..., RescueSource | None]] = {"dvd": _rescue_dvd, "bluray": _rescue_bluray}
+# What a disc is taken for when nothing has said: the DVD strategy turns away
+# a disc too large to be one.
 DEFAULT_RESCUE_KIND = "dvd"
 DISC_KIND_NAMES = {"dvd": "DVD", "bluray": "Blu-ray"}
+
+
+def _disc_kind_on_drive(optical_drive: str | None) -> str | None:
+    """The kind of disc in the drive, from the folders at its root."""
+    letter = (optical_drive or "").strip().rstrip("\\/")
+    if not letter:
+        return None
+    try:
+        if Path(f"{letter}\\BDMV").is_dir():
+            return "bluray"
+        if Path(f"{letter}\\VIDEO_TS").is_dir():
+            return "dvd"
+    except OSError:
+        pass
+    return None
+
+
+def _disc_kind_for_rescue(log_dir: Path, rescue_dir: Path, optical_drive: str | None) -> str | None:
+    """
+    The kind of disc being rescued: from the copy already started, else from
+    the scan this job saved, else -- "always" copies before any scan -- from
+    the disc itself.
+    """
+    if (rescue_dir / RESCUE_FOLDER).is_dir() and (rescue_dir / RESCUE_MAP).is_file():
+        return "bluray"
+    return _scanned_disc_kind(log_dir) or _disc_kind_on_drive(optical_drive)
 
 
 def _scanned_disc_kind(log_dir: Path) -> str | None:
@@ -666,9 +927,9 @@ def _settle_rescue_image(
     hour of imaging from nothing. Never allowed to fail the job.
     """
     rescue_dir = job_root / RESCUE_DIR
-    image_path = rescue_dir / RESCUE_IMAGE
+    image_path = _rescue_copy(rescue_dir)
     flag = rescue_dir / RESCUE_RIPPED_FLAG
-    if not flag.is_file() or not image_path.is_file():
+    if not flag.is_file() or not image_path.exists():
         return
     try:
         flag.unlink()
@@ -681,11 +942,11 @@ def _settle_rescue_image(
         gaps = None
     try:
         if not gaps:
-            image_path.unlink()
+            _remove_rescue_copy(image_path)
             (rescue_dir / rescue.KEEP_MARKER).unlink(missing_ok=True)
             (log_dir / rescue.GAPS_RECORD).unlink(missing_ok=True)
             return
-        image_bytes = image_path.stat().st_size
+        image_bytes = _path_bytes(image_path)
         message = (
             f"{gaps['summary']} The disc image is kept ({image_bytes / 1e9:.1f} GB in {rescue_dir}) so the "
             "missing parts can be filled in: clean the disc, or put it in another drive, and start it again "
@@ -741,7 +1002,7 @@ def _rip_gaps(
         minutes = sorted({int(seconds // 60) for seconds in known})
         summary += ", roughly " + _join_words([str(m) for m in minutes]) + " min in"
     else:
-        summary += ", in " + _join_words(sorted({name.rsplit("/", 1)[-1] for name, _, _ in spots}))
+        summary += ", in " + _join_words(sorted({re.split(r"[\\/]", name)[-1] for name, _, _ in spots}))
     summary += _gap_lengths_text(lengths)
     return {
         "summary": summary,
@@ -809,7 +1070,8 @@ def _adopt_kept_image(
         for marker in markers:
             kept_dir = marker.parent
             saved = rescue.load_state(kept_dir / RESCUE_MAP)
-            if not saved or not (kept_dir / RESCUE_IMAGE).is_file():
+            kept_copy = _rescue_copy(kept_dir)
+            if not saved or not kept_copy.exists():
                 continue
             kept_disc = saved.get("disc") or {}
             if int(kept_disc.get("volume_serial") or 0) != disc["volume_serial"]:
@@ -817,7 +1079,7 @@ def _adopt_kept_image(
             if str(kept_disc.get("volume_label") or "").strip() != disc["volume_label"].strip():
                 continue
             rescue_dir.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(kept_dir / RESCUE_IMAGE), str(rescue_dir / RESCUE_IMAGE))
+            shutil.move(str(kept_copy), str(rescue_dir / kept_copy.name))
             shutil.move(str(kept_dir / RESCUE_MAP), str(rescue_dir / RESCUE_MAP))
             marker.unlink(missing_ok=True)
             earlier_job = kept_dir.parent.name
@@ -911,7 +1173,14 @@ def _make_rescue_image(
         result = _run_rescue(conn, cfg, job_id, device, image_path, map_path, optical_drive, disc)
     finally:
         device.close()
+    return _rescue_outcome(note, result, image_path, map_path)
 
+
+def _rescue_outcome(note, result, image_path: Path, map_path: Path) -> tuple[Path, dict[str, Any] | None]:
+    """
+    Say how the copy went, and refuse to rip one with too much missing.
+    Returns the copy and the disc it was made from.
+    """
     missing = result.bad_sectors + result.unsettled_sectors
     summary = (
         f"{result.good_fraction * 100:.3f}% of the disc read; {missing} sector(s) "
@@ -945,7 +1214,9 @@ def _where_the_gaps_are(image_path: Path, saved: dict[str, Any]) -> str:
     if not gaps:
         return ""
     try:
-        lost = rescue.files_missing_sectors(rescue.image_files(image_path), gaps)
+        copied_files = (saved.get("disc") or {}).get("files")
+        files = rescue.FileLayout(copied_files).spans() if copied_files else rescue.image_files(image_path)
+        lost = rescue.files_missing_sectors(files, gaps)
     except Exception:  # noqa: BLE001 - a description must never fail the rip
         return ""
     if not lost:
@@ -988,7 +1259,9 @@ def _ensure_space_for_image(cfg: AppConfig, total_bytes: int, *, new_image: bool
 NEVER_SEEN_WAIT_SECONDS = 300.0
 
 
-def _open_rescue_device(conn, job_id: str, letter: str, optical_drive: str | None, disc: dict[str, Any] | None):
+def _open_rescue_device(
+    conn, job_id: str, letter: str, optical_drive: str | None, disc: dict[str, Any] | None, opener=None
+):
     """
     Open the raw drive, waiting out a drive that is not showing the disc.
 
@@ -1001,7 +1274,7 @@ def _open_rescue_device(conn, job_id: str, letter: str, optical_drive: str | Non
     """
     while True:
         try:
-            device = rescue.WindowsDiscDevice(letter)
+            device = (opener or rescue.WindowsDiscDevice)(letter)
             device.total_sectors()
             return device
         except rescue.DeviceGone:
@@ -1093,6 +1366,7 @@ def _run_rescue(
     map_path: Path,
     optical_drive: str | None,
     disc: dict[str, Any] | None,
+    layout=None,
 ):
     """
     Run the copy on a worker thread while this one keeps the job alive.
@@ -1138,6 +1412,7 @@ def _run_rescue(
                 on_progress=latest.update,
                 wait_for_disc=wait_for_disc,
                 unlock=unlock,
+                layout=layout,
             )
         except BaseException as exc:  # noqa: BLE001 - handed to the waiting thread
             outcome["error"] = exc

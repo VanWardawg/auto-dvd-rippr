@@ -52,7 +52,7 @@ class RescueRipBase(unittest.TestCase):
 
 
 class WhenRescueIsUsedTests(RescueRipBase):
-    def rip_disc(self, mode: str, drive_result, image_result=("made",)):
+    def rip_disc(self, mode: str, drive_result, image_result=("made",), on_drive=None, bluray=True):
         """
         Run _rip_disc with the two halves faked. drive_result / the image rip
         are either a return value or an exception to raise.
@@ -69,6 +69,10 @@ class WhenRescueIsUsedTests(RescueRipBase):
                 raise drive_result
             return drive_result
 
+        def rescue_bluray(conn, cfg, job_id, optical_drive, rescue_dir, *, after_failure=None):
+            calls.append(("copy-files", True))
+            return rip.RescueSource(spec=f"file:{rescue_dir / 'disc'}", disc=DISC)
+
         def make_image(*args, **kwargs):
             calls.append(("make-image", True))
             if image_result is None:
@@ -77,8 +81,11 @@ class WhenRescueIsUsedTests(RescueRipBase):
             image_path.write_bytes(b"image")
             return image_path, DISC
 
+        # Never the real drive: it may be in the middle of somebody's rip.
         with patch.object(rip, "_rip_from_source", side_effect=rip_from_source), patch.object(
             rip, "_make_rescue_image", side_effect=make_image
+        ), patch.object(rip, "_disc_kind_on_drive", return_value=on_drive), patch.dict(
+            rip.RESCUE_STRATEGIES, {"dvd": rip._rescue_dvd, **({"bluray": rescue_bluray} if bluray else {})}, clear=True
         ):
             result = rip._rip_disc(
                 self.conn, self.cfg, self.job_id, "D:", 0, self.job_root, self.out, self.logs, self.logs / "makemkv.log"
@@ -151,12 +158,32 @@ class WhenRescueIsUsedTests(RescueRipBase):
         self.scanned_as(6206, "DVD-Disc")
         self.assertEqual(rip._scanned_disc_kind(self.logs), "dvd")
 
-    def test_auto_does_not_wait_to_image_a_blu_ray(self) -> None:
-        # Dumbo: the drive dropped the disc, and the job then waited an hour
-        # to image a disc whose image MakeMKV cannot open.
+    def test_auto_copies_the_files_of_a_blu_ray(self) -> None:
+        # Dumbo: an image of a Blu-ray does not open in MakeMKV; a folder of
+        # its files does.
+        self.scanned_as(6209, "Blu-ray disc")
+        result, calls = self.rip_disc("auto", RipError(COULD_NOT_OPEN))
+        self.assertEqual(result[0], "image log")
+        self.assertEqual(
+            calls, [("dev:D:", False), ("copy-files", True), (f"file:{self.rescue_dir / 'disc'}", True)]
+        )
+
+    def test_always_tells_a_blu_ray_from_the_disc_when_nothing_has_scanned_it(self) -> None:
+        _, calls = self.rip_disc("always", RipError("the drive must not be tried first"), on_drive="bluray")
+        self.assertEqual(calls[0], ("copy-files", True))
+
+    def test_a_copy_already_started_says_what_kind_of_disc_it_is(self) -> None:
+        # The scan log is rewritten from the copy and can be missing; the
+        # copy in the job's folder cannot be mistaken.
+        (self.rescue_dir / "disc").mkdir(parents=True)
+        (self.rescue_dir / "disc.map.json").write_text("{}")
+        _, calls = self.rip_disc("auto", RipError("the drive must not be tried first"))
+        self.assertEqual(calls[0], ("copy-files", True))
+
+    def test_a_kind_nothing_can_rescue_stops_at_once(self) -> None:
         self.scanned_as(6209, "Blu-ray disc")
         with self.assertRaises(RipError) as caught:
-            self.rip_disc("auto", RipError(COULD_NOT_OPEN))
+            self.rip_disc("auto", RipError(COULD_NOT_OPEN), bluray=False)
         self.assertIn("could not open the disc", str(caught.exception))
         self.assertIn("no way to help with a Blu-ray", self.job_log())
 
@@ -164,20 +191,6 @@ class WhenRescueIsUsedTests(RescueRipBase):
         self.scanned_as(6206, "DVD disc")
         _, calls = self.rip_disc("auto", RipError(COULD_NOT_OPEN))
         self.assertIn(("make-image", True), calls)
-
-    def test_a_kind_of_disc_is_rescued_by_whatever_is_registered_for_it(self) -> None:
-        self.scanned_as(6209, "Blu-ray disc")
-        seen: list[tuple] = []
-
-        def rescue_bluray(conn, cfg, job_id, optical_drive, rescue_dir, *, after_failure=None):
-            seen.append((optical_drive, rescue_dir, str(after_failure)))
-            return rip.RescueSource(spec="file:C:\\copy-of-the-disc", disc=DISC)
-
-        with patch.dict(rip.RESCUE_STRATEGIES, {"bluray": rescue_bluray}):
-            result, calls = self.rip_disc("auto", RipError(COULD_NOT_OPEN))
-        self.assertEqual(result[0], "image log")
-        self.assertEqual(calls, [("dev:D:", False), ("file:C:\\copy-of-the-disc", True)])
-        self.assertEqual(seen, [("D:", self.rescue_dir, COULD_NOT_OPEN)])
 
 
 class MakeRescueImageTests(RescueRipBase):

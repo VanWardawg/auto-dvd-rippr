@@ -855,6 +855,11 @@ def build_parser() -> argparse.ArgumentParser:
     rescue_image = rescue_sub.add_parser("image", help="Copy a disc to an image file, resuming an earlier copy")
     rescue_image.add_argument("--drive", required=True, help="Drive letter, e.g. D:")
     rescue_image.add_argument("--out", required=True, help="Folder for disc.iso and disc.map.json")
+    rescue_image.add_argument(
+        "--as-files",
+        action="store_true",
+        help="Copy the disc's files into <out>/disc instead of making an image (Blu-rays; needs no administrator)",
+    )
     rescue_image.add_argument("--retry-passes", type=int, default=2)
     rescue_image.add_argument("--max-minutes", type=float, default=0.0, help="Stop after this long; 0 = no limit")
     rescue_image.add_argument(
@@ -875,7 +880,8 @@ def _run_rescue_command(args) -> int:
     from autorippr.rip import _disc_identity
 
     out = Path(args.out)
-    image_path, map_path = out / "disc.iso", out / "disc.map.json"
+    as_files = bool(getattr(args, "as_files", False))
+    image_path, map_path = out / ("disc" if as_files else "disc.iso"), out / "disc.map.json"
     if args.rescue_command == "status":
         state = rescue.load_state(map_path)
         if not state:
@@ -929,7 +935,10 @@ def _run_rescue_command(args) -> int:
         print(f"drive {'released the sector' if ok else 'still locked'} after {time.monotonic() - began:.0f}s", file=sys.stderr, flush=True)
 
     try:
-        device = rescue.WindowsDiscDevice(args.drive)
+        if as_files:
+            device = rescue.WindowsDiscFiles(args.drive.strip().rstrip("\\/") + "\\")
+        else:
+            device = rescue.WindowsDiscDevice(args.drive)
         result = rescue.rescue_disc(
             device,
             image_path,
@@ -944,6 +953,7 @@ def _run_rescue_command(args) -> int:
             on_progress=report,
             wait_for_disc=wait_for_disc,
             unlock=unlock,
+            layout=device.layout if as_files else None,
         )
     except rescue.RescueLocked as exc:
         print(f"Rescue error: the drive would not release copy-protected sectors: {exc}", file=sys.stderr)
@@ -958,7 +968,9 @@ def _run_rescue_command(args) -> int:
     gaps = [(a, n) for a, n, status in state["map"].ranges() if status != rescue.GOOD] if state else []
     unread_files = [
         {"file": path, "sectors": count}
-        for path, count in rescue.files_missing_sectors(rescue.image_files(image_path), gaps)
+        for path, count in rescue.files_missing_sectors(
+            device.layout.spans() if as_files else rescue.image_files(image_path), gaps
+        )
     ]
     print(json.dumps(dict(result.to_dict(), image=str(image_path), unread_files=unread_files), indent=2))
     return 0

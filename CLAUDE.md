@@ -105,13 +105,19 @@ TV and movie jobs take different paths: **TV identifies before ripping**
   protected sectors until a player has authenticated, so the copy has MakeMKV
   open the disc first (`unlock_drive_with_makemkv`) -- a dropout locks the
   drive again. That refusal (`SectorLocked`) and a drive that lost the disc
-  (`DeviceGone`) must never be recorded as bad sectors. DVDs only today: a
-  sector copy of a Blu-ray read perfectly and MakeMKV would not open it as an
-  image (Dumbo, 2026-12-06). It does open as a folder of the copy's files with
-  the `discatt.dat` from MakeMKV's own backup beside them; that strategy is
-  designed in `docs/PROGRESS.md` and not built. How each kind of disc is rescued is one table,
-  `RESCUE_STRATEGIES` in `rip.py`; a kind with no entry fails straight away
-  instead of waiting on an image that cannot help.
+  (`DeviceGone`) must never be recorded as bad sectors. A Blu-ray is not
+  imaged: MakeMKV would not open a perfect sector copy of one (Dumbo,
+  2026-12-06). Its files are copied instead, still encrypted, by the same
+  engine and map (`FileLayout`, `WindowsDiscFiles` -- through the filesystem,
+  so no raw access), into `rescue/disc/`, and MakeMKV rips `file:<folder>`.
+  The folder only opens with the `discatt.dat` MakeMKV's own `backup` writes,
+  so that backup is run just long enough to get it (`_fetch_disc_attributes`).
+  How each kind of disc is rescued is one table, `RESCUE_STRATEGIES` in
+  `rip.py`; a kind with no entry fails straight away instead of waiting on a
+  copy that cannot help.
+- **Tests must never reach the real optical drive.** A test that calls
+  `_rip_disc` with `"D:"` and leaves `_disc_kind_on_drive` unpatched stats the
+  drive, and did so in the middle of a real rip (2026-12-23).
 - **A rescue image kept on purpose is not rubbish.** A rip with gaps in what
   it ripped leaves `rescue/keep.json` beside the image so the same disc can
   fill them in later. `purge_local_files` (the automatic reclaim) must spare

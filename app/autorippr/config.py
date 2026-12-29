@@ -148,7 +148,8 @@ class AppConfig:
     # sector, resumably, and have MakeMKV rip the image. "off" never does;
     # "auto" turns to it once a rip from the drive has failed in a way that
     # looks like the drive or the disc; "always" images every disc first.
-    # DVDs only: an image of a Blu-ray has not been shown to open.
+    # A DVD is copied as an image; a Blu-ray, whose image MakeMKV will not
+    # open, as a folder of its files.
     rescue_mode: str = "off"
     # Extra passes over sectors that would not read, after the first attempt
     # at each. Every pass over a bad sector costs seconds, so this trades time

@@ -23,9 +23,11 @@ copies sectors and can be tested against a fake device.
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import platform
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -205,6 +207,11 @@ def same_disc(saved: dict[str, Any] | None, disc: dict[str, Any] | None) -> bool
     for key in ("volume_serial", "volume_label"):
         if saved.get(key) and disc.get(key) and saved.get(key) != disc.get(key):
             return False
+    # A copy made file by file (FileLayout) is only good for a disc holding
+    # the same files at the same sizes.
+    if saved.get("files") and disc.get("files"):
+        if [list(item) for item in saved["files"]] != [list(item) for item in disc["files"]]:
+            return False
     return True
 
 
@@ -311,7 +318,7 @@ class _Run:
         self.image.flush()
         try:
             os.fsync(self.image.fileno())
-        except OSError:
+        except (OSError, AttributeError):
             pass
         self.stats["seconds"] = round(float(self.stats.get("seconds_before", 0.0)) + time.monotonic() - self.started, 1)
         save_state(self.map_path, self.map, self.disc, self.stats)
@@ -534,11 +541,16 @@ def rescue_disc(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     wait_for_disc: Callable[[], None] | None = None,
     unlock: Callable[[Callable[[], bool]], None] | None = None,
+    layout: "FileLayout | None" = None,
 ) -> RescueResult:
     """
     Copy the disc into image_path, resuming from map_path if it describes the
     same disc. Returns what was and was not read. Raises RescueCancelled, with
     everything saved, if should_continue() turns false.
+
+    With a layout, image_path is a folder and the copy is the disc's files
+    under it instead of one image: the device's sectors are those files laid
+    end to end (see FileLayout).
 
     unlock is called when the drive refuses a copy-protected sector. It is
     given a function that says whether the drive has released the sector yet,
@@ -550,9 +562,15 @@ def rescue_disc(
     if total <= 0:
         raise DeviceGone("the drive reports an empty disc")
     disc = dict(disc or {}, total_sectors=total)
+    if layout is not None:
+        if layout.total_sectors != total:
+            raise ValueError("the layout and the device disagree about the size of the disc")
+        disc["files"] = layout.to_list()
 
     saved = load_state(map_path)
     stats: dict[str, Any] = {"dropouts": 0, "runs": 0, "seconds_before": 0.0}
+    if saved and bool(saved.get("disc", {}).get("files")) != (layout is not None):
+        saved = None
     if saved and image_path.exists() and same_disc(saved.get("disc"), disc):
         rescue_map: RescueMap = saved["map"]
         stats.update(saved.get("stats") or {})
@@ -563,11 +581,21 @@ def rescue_disc(
     else:
         rescue_map = RescueMap(total)
         image_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(image_path, "wb"):
-            pass
+        if layout is not None:
+            # Another disc's files must not be left among this one's.
+            if image_path.is_dir():
+                shutil.rmtree(image_path)
+            image_path.mkdir()
+        else:
+            with open(image_path, "wb"):
+                pass
     stats["runs"] = int(stats.get("runs", 0)) + 1
 
-    with open(image_path, "r+b") as image:
+    if layout is not None:
+        image = FolderImage(image_path, layout)
+    else:
+        image = open(image_path, "r+b")
+    with image:
         # Full size from the start: MakeMKV must find the filesystem's last
         # sectors where it expects them even if they were never read.
         image.truncate(total * SECTOR_BYTES)
@@ -778,6 +806,362 @@ class WindowsDiscDevice:
         if getattr(self, "_handle", None) is not None:
             self._k32.CloseHandle(self._handle)
             self._handle = None
+
+
+# ------------------------------------------- a disc copied as its files
+#
+# A sector image of a Blu-ray is no use: MakeMKV will not open one (Dumbo,
+# 2026-12-06). It does open a folder of the disc's files, still encrypted, with
+# the discatt.dat its own backup writes beside them. So a Blu-ray is copied
+# file by file -- by the same engine, with the same map: the files are laid end
+# to end as one run of sectors, each taking whole sectors, and "sector N" means
+# a place in one of them.
+#
+# The files are read through the filesystem, which also means no raw access to
+# the drive and so no administrator rights.
+
+# The film is in the streams; everything else is small and MakeMKV cannot open
+# the copy without it. So everything else is read first.
+_STREAM_SUFFIXES = (".m2ts", ".ssif")
+
+
+class FileLayout:
+    """The files of a disc, in copy order, as (path with forward slashes, bytes)."""
+
+    def __init__(self, files: list[tuple[str, int]] | list[list[Any]]) -> None:
+        self.files: list[tuple[str, int]] = [(str(path), int(size)) for path, size in files]
+        self._first: list[int] = []
+        position = 0
+        for _, size in self.files:
+            self._first.append(position)
+            position += (size + SECTOR_BYTES - 1) // SECTOR_BYTES
+        self.total_sectors = position
+
+    def to_list(self) -> list[list[Any]]:
+        return [[path, size] for path, size in self.files]
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, FileLayout) and self.files == other.files
+
+    def spans(self) -> list[tuple[str, int, int]]:
+        """(path, first sector, sector count) for every file with anything in it."""
+        return [
+            (path, first, (size + SECTOR_BYTES - 1) // SECTOR_BYTES)
+            for (path, size), first in zip(self.files, self._first)
+            if size > 0
+        ]
+
+    def pieces(self, sector: int, count: int) -> list[tuple[int, int, int]]:
+        """
+        The run of sectors as (file number, first sector within it, sector
+        count) pieces: a run can cross from one file into the next.
+        """
+        if sector < 0 or count <= 0 or sector + count > self.total_sectors:
+            raise ValueError(f"sectors {sector}+{count} are outside the disc")
+        found: list[tuple[int, int, int]] = []
+        end = sector + count
+        for index, (first, (_, size)) in enumerate(zip(self._first, self.files)):
+            length = (size + SECTOR_BYTES - 1) // SECTOR_BYTES
+            start = max(sector, first)
+            stop = min(end, first + length)
+            if stop > start:
+                found.append((index, start - first, stop - start))
+            if first >= end:
+                break
+        return found
+
+
+def disc_file_layout(root: Path | str) -> FileLayout:
+    """
+    The layout of the files under root (a disc's drive, e.g. "D:\\").
+
+    Raises DeviceGone if the disc is not there to be listed, ReadError if it is
+    there and its directories will not read.
+    """
+    root = Path(root)
+    found: list[tuple[str, int]] = []
+
+    def failed(error: OSError) -> None:
+        raise error
+
+    try:
+        if not root.is_dir():
+            raise DeviceGone(f"{root} is not showing a disc")
+        for folder, _, names in os.walk(root, onerror=failed):
+            for name in names:
+                path = Path(folder) / name
+                found.append((path.relative_to(root).as_posix(), path.stat().st_size))
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in _GONE_WINERRORS or not root.is_dir():
+            raise DeviceGone(f"listing {root}: {exc}") from exc
+        raise ReadError(f"listing {root}: {exc}") from exc
+    found.sort(key=lambda item: (item[0].lower().endswith(_STREAM_SUFFIXES), item[0].lower()))
+    return FileLayout(found)
+
+
+class FolderImage:
+    """
+    Where a copy made to a FileLayout is written: the files themselves, under
+    a folder. Takes the place of the single image file, so it is sought and
+    written by position in the run of sectors.
+    """
+
+    _OPEN_AT_ONCE = 4
+
+    def __init__(self, root: Path, layout: FileLayout) -> None:
+        self.root = Path(root)
+        self.layout = layout
+        self._position = 0
+        self._open: dict[int, Any] = {}
+
+    def __enter__(self) -> "FolderImage":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def _path(self, index: int) -> Path:
+        return self.root.joinpath(*self.layout.files[index][0].split("/"))
+
+    def truncate(self, _size: int | None = None) -> None:
+        """Every file at its full size, read or not, as MakeMKV expects to find it."""
+        for index, (_, size) in enumerate(self.layout.files):
+            path = self._path(index)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.is_file():
+                with open(path, "wb"):
+                    pass
+            if path.stat().st_size != size:
+                with open(path, "r+b") as handle:
+                    handle.truncate(size)
+
+    def _handle(self, index: int):
+        handle = self._open.get(index)
+        if handle is None:
+            while len(self._open) >= self._OPEN_AT_ONCE:
+                oldest = next(iter(self._open))
+                self._open.pop(oldest).close()
+            handle = open(self._path(index), "r+b")
+            self._open[index] = handle
+        return handle
+
+    def seek(self, position: int) -> None:
+        self._position = int(position)
+
+    def write(self, data: bytes) -> None:
+        sector, offset = divmod(self._position, SECTOR_BYTES)
+        if offset or len(data) % SECTOR_BYTES:
+            raise ValueError("a folder image is written in whole sectors")
+        taken = 0
+        for index, first, count in self.layout.pieces(sector, len(data) // SECTOR_BYTES):
+            size = self.layout.files[index][1]
+            start = first * SECTOR_BYTES
+            # The last sector of a file is padding past the file's end.
+            keep = min(count * SECTOR_BYTES, size - start)
+            handle = self._handle(index)
+            handle.seek(start)
+            handle.write(data[taken : taken + keep])
+            taken += count * SECTOR_BYTES
+        self._position += len(data)
+
+    def flush(self) -> None:
+        for handle in self._open.values():
+            try:
+                handle.flush()
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        for handle in self._open.values():
+            try:
+                handle.close()
+            except OSError:
+                pass
+        self._open = {}
+
+
+# Read without the system cache from this size up, so that a failed read is
+# the sectors asked for and not the cache's read-ahead around them. Smaller
+# files go through the cache: some are stored inside their own directory entry,
+# where uncached reads are not always allowed.
+_UNCACHED_FROM_BYTES = 1048576
+_FILE_FLAG_NO_BUFFERING = 0x20000000
+_FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
+_ERROR_INVALID_PARAMETER = 87
+
+
+class WindowsDiscFiles:
+    """
+    A disc's files, read through the filesystem and presented as one run of
+    sectors in the order of a FileLayout. root is the drive, e.g. "D:\\".
+    """
+
+    def __init__(self, root: Path | str) -> None:
+        if platform.system().lower() != "windows":
+            raise OSError("reading a disc's files this way is implemented for Windows only")
+        import ctypes
+        from ctypes import wintypes
+
+        self.root = Path(root)
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.ReadFile.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        k32.ReadFile.restype = wintypes.BOOL
+        k32.SetFilePointerEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_longlong,
+            ctypes.POINTER(ctypes.c_longlong),
+            wintypes.DWORD,
+        ]
+        k32.SetFilePointerEx.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        self._k32 = k32
+        self._handle = None
+        self._handle_index: int | None = None
+        self._handle_cached = False
+        # Files that turned out not to allow uncached reads.
+        self._cached_only: set[int] = set()
+        self._buffer_map: mmap.mmap | None = None
+        self._buffer = None
+        self.last_error = 0
+        self.layout = disc_file_layout(self.root)
+        if self.layout.total_sectors <= 0:
+            raise DeviceGone(f"{self.root} is not showing any files")
+
+    def total_sectors(self) -> int:
+        return self.layout.total_sectors
+
+    def _fail(self, what: str) -> Exception:
+        code = self._ctypes.get_last_error()
+        self.last_error = code
+        text = self._ctypes.FormatError(code).strip()
+        if code in _GONE_WINERRORS:
+            return DeviceGone(f"{what}: {text} (Windows error {code})")
+        return ReadError(f"{what}: {text} (Windows error {code})")
+
+    def _close_handle(self) -> None:
+        if self._handle is not None:
+            self._k32.CloseHandle(self._handle)
+        self._handle = None
+        self._handle_index = None
+
+    def _open_file(self, index: int) -> None:
+        if self._handle is not None and self._handle_index == index:
+            return
+        self._close_handle()
+        path, size = self.layout.files[index]
+        full = str(self.root.joinpath(*path.split("/")))
+        generic_read, share_read, open_existing = 0x80000000, 0x00000001, 3
+        cached = size < _UNCACHED_FROM_BYTES or index in self._cached_only
+        handle = None
+        if not cached:
+            flags = _FILE_FLAG_NO_BUFFERING | _FILE_FLAG_SEQUENTIAL_SCAN
+            handle = self._k32.CreateFileW(full, generic_read, share_read, None, open_existing, flags, None)
+            if handle is None or handle == self._wintypes.HANDLE(-1).value:
+                if self._ctypes.get_last_error() != _ERROR_INVALID_PARAMETER:
+                    raise self._fail(f"opening {path}")
+                cached = True
+        if cached:
+            handle = self._k32.CreateFileW(
+                full, generic_read, share_read, None, open_existing, _FILE_FLAG_SEQUENTIAL_SCAN, None
+            )
+            if handle is None or handle == self._wintypes.HANDLE(-1).value:
+                raise self._fail(f"opening {path}")
+        self._handle = handle
+        self._handle_index = index
+        self._handle_cached = cached
+
+    def _aligned(self, size: int):
+        """A buffer on a page boundary, which uncached reads insist on."""
+        if self._buffer_map is None or len(self._buffer_map) < size:
+            self._buffer = None
+            if self._buffer_map is not None:
+                self._buffer_map.close()
+            self._buffer_map = mmap.mmap(-1, max(size, 64 * SECTOR_BYTES))
+            self._buffer = (self._ctypes.c_char * len(self._buffer_map)).from_buffer(self._buffer_map)
+        return self._buffer
+
+    def _read_piece(self, index: int, first: int, count: int) -> bytes:
+        path, size = self.layout.files[index]
+        start = first * SECTOR_BYTES
+        wanted = count * SECTOR_BYTES
+        expected = min(wanted, size - start)
+        for _ in range(2):
+            self._open_file(index)
+            buffer = self._aligned(wanted)
+            got = self._wintypes.DWORD(0)
+            if not self._k32.SetFilePointerEx(self._handle, start, None, 0):
+                raise self._fail(f"seeking in {path}")
+            if self._k32.ReadFile(self._handle, buffer, wanted, self._ctypes.byref(got), None):
+                break
+            code = self._ctypes.get_last_error()
+            if code == _ERROR_INVALID_PARAMETER and not self._handle_cached:
+                # This file, or this filesystem, will not be read uncached.
+                self._cached_only.add(index)
+                self._close_handle()
+                continue
+            raise self._fail(f"reading {path} at {start}")
+        else:
+            raise ReadError(f"reading {path} at {start}: not readable with or without the cache")
+        if got.value != expected:
+            raise ReadError(f"short read of {path} at {start}")
+        return bytes(self._buffer_map[:expected]).ljust(wanted, bytes(1))
+
+    def read(self, sector: int, count: int) -> bytes:
+        try:
+            return b"".join(
+                self._read_piece(index, first, length) for index, first, length in self.layout.pieces(sector, count)
+            )
+        except ReadError as failure:
+            if not self._media_ready():
+                # As with the raw drive: a drive that has dropped the disc can
+                # answer with a plain I/O error, and those sectors are not bad.
+                self._close_handle()
+                raise DeviceGone(f"{failure}; the drive no longer shows the disc") from failure
+            raise
+        except DeviceGone:
+            self._close_handle()
+            raise
+
+    def _media_ready(self) -> bool:
+        try:
+            return self.root.is_dir()
+        except OSError:
+            return False
+
+    def reopen(self) -> None:
+        self._close_handle()
+        if disc_file_layout(self.root) != self.layout:
+            raise ReadError("a disc with different files is now in the drive")
+
+    def close(self) -> None:
+        self._close_handle()
+        self._buffer = None
+        if self._buffer_map is not None:
+            try:
+                self._buffer_map.close()
+            except (BufferError, ValueError):
+                pass
+            self._buffer_map = None
 
 
 # -------------------------------------------------- what kind of disc
