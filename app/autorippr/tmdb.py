@@ -1266,6 +1266,10 @@ def _build_candidate(
                 "query_source": query_source,
                 "first_air_date": first_air_date,
                 "release_date": release_date,
+                # What a person picks by: with six films of one name, the
+                # years say little and the poster says it at a glance.
+                "poster_path": item.get("poster_path") or None,
+                "overview": (str(item.get("overview") or "")[:400]) or None,
             },
         "selected": 0,
         "manual_override": 0,

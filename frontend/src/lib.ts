@@ -342,6 +342,25 @@ export function parseScoreBreakdown(value?: string) {
   }
 }
 
+const TMDB_POSTER_BASE = "https://image.tmdb.org/t/p/w154";
+
+/**
+ * The candidate's poster, or null when TMDB has none or the job was
+ * identified before posters were kept. The path comes back from a web
+ * service, so only the shape TMDB uses is turned into a URL.
+ */
+export function tmdbPosterUrl(candidate: TmdbCandidate): string | null {
+  const path = parseScoreBreakdown(candidate.score_breakdown_json)?.poster_path;
+  if (typeof path !== "string" || !/^\/[A-Za-z0-9_-]+\.(jpg|png)$/.test(path)) return null;
+  return TMDB_POSTER_BASE + path;
+}
+
+/** A sentence or two about the candidate, when TMDB has one. */
+export function tmdbOverview(candidate: TmdbCandidate): string | null {
+  const overview = parseScoreBreakdown(candidate.score_breakdown_json)?.overview;
+  return typeof overview === "string" && overview.trim() ? overview.trim() : null;
+}
+
 export function tmdbCandidateDisplay(candidate: TmdbCandidate) {
   const year = candidate.year ?? "—";
   return `${candidate.title} (${year}) • ${candidate.media_type.toUpperCase()} • ${(candidate.score * 100).toFixed(1)}%`;
@@ -505,6 +524,27 @@ export function startBlockedReason(form: StartJobRequest): string | null {
   if (form.seasonNumber == null) return "Choose the season first.";
   if (form.episodeRangeStart == null) return "Choose which episode is on this disc.";
   return null;
+}
+
+/**
+ * The job that stops continuous mode from starting this disc again: the
+ * newest job for the disc in this drive, when that job failed.
+ *
+ * A drive that cannot open a disc reports it as gone and back again, which
+ * looks exactly like a person swapping discs. Without this, a disc that
+ * failed was started again the moment it reappeared -- a new job every eight
+ * minutes, all night, on a disc the drive could not read (Newsies,
+ * 2026-12-23). A failed disc waits for a person: Resume, or Start by hand.
+ * A disc whose newest job finished is still started again when re-inserted.
+ */
+export function failedJobForDisc(jobs: JobSummary[], drive: string, label: string): JobSummary | null {
+  let newest: JobSummary | null = null;
+  for (const job of jobs) {
+    if (job.disc_label !== label) continue;
+    if ((job.optical_drive ?? "").toUpperCase() !== drive.toUpperCase()) continue;
+    if (newest === null || job.updated_at > newest.updated_at) newest = job;
+  }
+  return newest !== null && newest.status === "error" ? newest : null;
 }
 
 /**

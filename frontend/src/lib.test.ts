@@ -24,6 +24,9 @@ import {
   reconcileGuidedReviewRows,
   clearPickedEpisode,
   startBlockedReason,
+  tmdbPosterUrl,
+  tmdbOverview,
+  failedJobForDisc,
   filterEpisodeChoices,
   findDuplicateAssignments,
   splitMappingReason,
@@ -925,3 +928,49 @@ describe("multi-version discs", () => {
   });
 });
 
+
+describe("failedJobForDisc", () => {
+  const job = (id: string, status: string, updated_at: string, extra: object = {}) =>
+    ({ id, disc_label: "Newsies", optical_drive: "D:", media_type: "movie", status, updated_at, ...extra }) as never;
+
+  it("holds back a disc whose newest job failed", () => {
+    const jobs = [job("old", "done", "2026-12-23T21:24:05+00:00"), job("new", "error", "2026-12-24T03:51:04+00:00")];
+    expect(failedJobForDisc(jobs, "d:", "Newsies")?.id).toBe("new");
+  });
+
+  it("lets a disc start again once a later job finished", () => {
+    const jobs = [job("new", "done", "2026-12-26T17:10:00+00:00"), job("old", "error", "2026-12-24T03:51:04+00:00")];
+    expect(failedJobForDisc(jobs, "D:", "Newsies")).toBeNull();
+  });
+
+  it("ignores failures of another disc or another drive", () => {
+    const jobs = [
+      job("a", "error", "2026-12-24T03:51:04+00:00", { disc_label: "PLANES" }),
+      job("b", "error", "2026-12-24T03:51:04+00:00", { optical_drive: "E:" }),
+    ];
+    expect(failedJobForDisc(jobs, "D:", "Newsies")).toBeNull();
+    expect(failedJobForDisc([], "D:", "Newsies")).toBeNull();
+  });
+});
+
+describe("tmdbPosterUrl", () => {
+  const candidate = (breakdown: object | null) =>
+    ({ tmdb_id: 10756, media_type: "movie", title: "The Haunted Mansion", year: 2003, score: 0.6, selected: 0,
+       manual_override: 0, score_breakdown_json: breakdown ? JSON.stringify(breakdown) : undefined }) as never;
+
+  it("builds the poster address from the path TMDB gave", () => {
+    expect(tmdbPosterUrl(candidate({ poster_path: "/aB3_x-9.jpg" }))).toBe("https://image.tmdb.org/t/p/w154/aB3_x-9.jpg");
+  });
+
+  it("has none for an older job, a film without one, or a path of another shape", () => {
+    expect(tmdbPosterUrl(candidate(null))).toBeNull();
+    expect(tmdbPosterUrl(candidate({ poster_path: null }))).toBeNull();
+    expect(tmdbPosterUrl(candidate({ poster_path: "//evil.example/x.jpg" }))).toBeNull();
+    expect(tmdbPosterUrl(candidate({ poster_path: "/../x.jpg" }))).toBeNull();
+  });
+
+  it("offers the overview only when there is one", () => {
+    expect(tmdbOverview(candidate({ overview: " A realtor and his family. " }))).toBe("A realtor and his family.");
+    expect(tmdbOverview(candidate({ overview: "" }))).toBeNull();
+  });
+});

@@ -66,6 +66,7 @@ import {
   describeTitleVersion,
   formatBytes,
   describeActionError,
+  failedJobForDisc,
   formatCalendarDate,
   formatCompletionSince,
   formatDurationSince,
@@ -88,6 +89,8 @@ import {
   ripTitleDisplay,
   startBlockedReason,
   tmdbCandidateDisplay,
+  tmdbOverview,
+  tmdbPosterUrl,
 } from "./lib";
 import type { DriveCardState, EpisodeChoice, GuidedReviewRowDraft, GuidedSplitDraft } from "./lib";
 import type { DiscScope, SeasonEpisodeOption, TvShowDetail, TvShowResult } from "./types";
@@ -715,6 +718,23 @@ export default function App() {
                   ? {
                       ...entry,
                       continuousStatus: `Disc already has a job in progress (${matchingExistingJob.status}): ${disc.volume_label}`,
+                    }
+                  : entry,
+              ),
+            );
+            continue;
+          }
+
+          const failedJob = failedJobForDisc(jobsRef.current, disc.drive, disc.volume_label);
+          if (failedJob) {
+            // Not marked as auto-started either: once the failed job is
+            // resumed, deleted or superseded, the disc is free to start.
+            setDriveCards((cards) =>
+              cards.map((entry) =>
+                entry.id === card.id
+                  ? {
+                      ...entry,
+                      continuousStatus: `${disc.volume_label}: the last rip of this disc failed — press Resume on it, or Start to try again`,
                     }
                   : entry,
               ),
@@ -2633,8 +2653,9 @@ export default function App() {
                         <small>
                           Copies the disc to a file in staging one sector at a time, keeping track of what has
                           been read, then rips from that copy. A drive dropout or a bad spot costs only the
-                          sectors it hit, and a retry carries on where the last one stopped. DVDs only, and it
-                          needs room in staging for the whole disc as well as the rip.
+                          sectors it hit, and a retry carries on where the last one stopped. Works for DVDs and
+                          Blu-rays, and needs room in staging for the whole disc as well as the rip (a Blu-ray
+                          can be 50 GB).
                         </small>
                       </label>
                       <label>
@@ -3120,9 +3141,49 @@ export default function App() {
                       ))}
                     </select>
                   </label>
+                  {tmdbCandidates.length > 1 ? (
+                    <div className="poster-strip" role="listbox" aria-label="Candidates by poster">
+                      {tmdbCandidates.map((candidate) => {
+                        const poster = tmdbPosterUrl(candidate);
+                        const chosen = String(candidate.tmdb_id) === String(modalValues.tmdbId ?? "");
+                        return (
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={chosen}
+                            key={`poster-${candidate.media_type}-${candidate.tmdb_id}`}
+                            className={chosen ? "poster-tile poster-tile-chosen" : "poster-tile"}
+                            title={tmdbOverview(candidate) ?? candidate.title}
+                            onClick={() =>
+                              setModalValues((v) => ({
+                                ...v,
+                                tmdbId: String(candidate.tmdb_id),
+                                mediaType: candidate.media_type,
+                              }))
+                            }
+                          >
+                            {poster ? (
+                              <img src={poster} alt="" loading="lazy" />
+                            ) : (
+                              <span className="poster-missing">No poster</span>
+                            )}
+                            <span className="poster-caption">
+                              {candidate.title} ({candidate.year ?? "—"})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                   {selectedTmdbCandidate ? (
                     <div className="candidate-card">
+                      {tmdbPosterUrl(selectedTmdbCandidate) && tmdbCandidates.length <= 1 ? (
+                        <img className="candidate-poster" src={tmdbPosterUrl(selectedTmdbCandidate) ?? ""} alt="" />
+                      ) : null}
                       <strong>{selectedTmdbCandidate.title}</strong>
+                      {tmdbOverview(selectedTmdbCandidate) ? (
+                        <p className="candidate-overview">{tmdbOverview(selectedTmdbCandidate)}</p>
+                      ) : null}
                       <p>{selectedTmdbCandidate.media_type.toUpperCase()} • {selectedTmdbCandidate.year ?? "Unknown year"}</p>
                       <p>Score: {(selectedTmdbCandidate.score * 100).toFixed(1)}%</p>
                       {parseScoreBreakdown(selectedTmdbCandidate.score_breakdown_json)?.query_source ? (
